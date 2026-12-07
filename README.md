@@ -18,6 +18,14 @@
   <a href="#privacy">Privacy</a>
 </p>
 
+<p align="center">
+  <strong>English</strong> ·
+  <a href="README.ko.md">한국어</a> ·
+  <a href="README.ja.md">日本語</a> ·
+  <a href="README.zh-Hans.md">简体中文</a> ·
+  <a href="README.zh-Hant.md">繁體中文</a>
+</p>
+
 Melisma samples the top edge of your active window in its native display color space and renders a smooth, click-through 64-stop horizontal gradient directly behind the macOS menu bar and window corners—turning the sharp boundary between apps and the top bezel into one continuous surface.
 
 ---
@@ -112,7 +120,7 @@ NOTARY_PROFILE="MelismaNotary" \
 ## Privacy
 
 - **100% On-Device**: Melisma makes zero network requests and contains zero analytics or crash-reporting SDKs.
-- **Minimal Capture Footprint**: Captures only a downsampled top-edge strip (`6pt` tall) in memory to compute the 64-stop color profile. Nothing is saved to disk.
+- **Minimal Capture Footprint**: Reads only a downsampled `6pt` top-edge strip and a low-res `64×40` canvas snapshot in memory to compute the color profile. Nothing is ever written to disk.
 - **System HUD Exclusion**: Excludes macOS Control Center, Notification Center, Spotlight, and OSD overlays via `SCContentFilter` so system HUDs never taint menu bar colors.
 
 ---
