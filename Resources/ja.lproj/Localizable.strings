@@ -1,0 +1,60 @@
+/* Glyph polarity */
+"polarity.lightText" = "白文字";
+"polarity.darkText" = "黒文字";
+
+/* Live status */
+"status.idle" = "待機中";
+"status.paused" = "一時停止";
+"status.noTopWindow" = "上端ウィンドウなし";
+"status.menuBarHidden" = "メニューバー非表示";
+"status.waitingPermission" = "権限待機中";
+"status.sampling" = "サンプリング中";
+
+/* Fill modes */
+"fillMode.ambient.title" = "アンビエント同期";
+"fillMode.ambient.short" = "アンビエント";
+"fillMode.pureBlack.title" = "ピュアブラック";
+"fillMode.pureBlack.short" = "OLEDブラック";
+"fillMode.paused.title" = "一時停止";
+"fillMode.paused.short" = "停止";
+
+/* Sync engines */
+"syncEngine.label" = "同期エンジン";
+"syncEngine.scrollBurst.short" = "スマートバースト";
+"syncEngine.scrollBurst.help" = "スクロールやクリック時に30fpsで応答し、画面収録インジケータは表示されません。";
+"syncEngine.realtimeStream.short" = "60fpsストリーム";
+"syncEngine.realtimeStream.notice" = "60fpsストリーム使用中はmacOSの画面収録インジケータが表示されます。";
+
+/* Contrast policies */
+"contrastPolicy.adaptiveContrast" = "色を維持";
+"contrastPolicy.exactRaw" = "元の色のまま";
+"contrastPolicy.transparent" = "透明";
+"contrastPolicy.darkTint" = "ダークティント";
+"contrastPolicy.pureBlack" = "ピュアブラック";
+
+/* Toggles */
+"toggle.on" = "オン";
+"toggle.off" = "オフ";
+
+/* Tuning sliders */
+"tuning.topOpacity" = "上部の不透明度";
+"tuning.horizontalSpread" = "水平のにじみ (ブラー)";
+"tuning.emaFactor" = "時間補間 (EMA)";
+"tuning.transitionDuration" = "トランジション速度";
+"tuning.brightnessCap" = "明るさ上限 (視認性)";
+"tuning.canvasAnchor" = "背景アンカー";
+"tuning.canvasAnchor.help" = "メニューバーの明るさをウィンドウ背景に固定し、上端の色調だけをガラスのように重ねます。";
+
+/* Options */
+"options.contrastPolicy" = "明るいウィンドウ";
+"options.topCornerSeam" = "上部コーナー (28pt)";
+"options.bottomCornerSeam" = "下部コーナー (32pt)";
+"options.launchAtLogin" = "ログイン時に開く";
+
+/* Permission & footer */
+"permission.grant" = "画面収録を許可";
+"permission.restart" = "再起動";
+"permission.restart.help" = "システム設定で画面収録を許可したあと、Melismaを再起動します。";
+"footer.reset" = "リセット";
+"footer.checkUpdates" = "GitHubでアップデートを確認";
+"footer.quit" = "終了";

@@ -1,0 +1,298 @@
+import AppKit
+import CoreGraphics
+import CoreMedia
+import CoreVideo
+import ScreenCaptureKit
+import os
+
+/// Lean 60fps pure-color SCStream capturing only the clean 6pt top-edge anticipation strip
+/// (`y = menuBarHeight + 2.0`, `384x8` 32BGRA) with zero Metal/CoreImage/blur.
+final class LiveColorStream: NSObject, SCStreamOutput, @unchecked Sendable {
+    private struct ControlState {
+        var frozen: Bool = false
+        var mainBusy: Bool = false
+        var running: Bool = false
+        var winStartFrac: CGFloat = 0.0
+        var winEndFrac: CGFloat = 1.0
+        var windowFracs: [ClosedRange<CGFloat>] = []
+        var glyphPolarity: MenuBarGlyphPolarity = .lightText
+        var applyContrastGuard: Bool = true
+        var horizontalSpread: Double = TuningParameters.defaults.horizontalSpread
+        var brightnessCap: Double = TuningParameters.defaults.brightnessCap
+        var canvasAnchor: CanvasColorAnchor? = nil
+        var canvasAnchorStrength: Double = TuningParameters.defaults.canvasAnchor
+        var stream: SCStream? = nil
+    }
+
+    private let geom: ScreenGeometry
+    private let targetColorSpace: CGColorSpace
+    private let onSample: @MainActor @Sendable (SampledAppearance) -> Void
+    private let streamQueue = DispatchQueue(label: "app.melisma.Melisma.livecolorstream", qos: .userInteractive)
+    private let stateLock = OSAllocatedUnfairLock(initialState: ControlState())
+
+    init(
+        geom: ScreenGeometry,
+        targetColorSpace: CGColorSpace,
+        onSample: @escaping @MainActor @Sendable (SampledAppearance) -> Void
+    ) {
+        self.geom = geom
+        self.targetColorSpace = targetColorSpace
+        self.onSample = onSample
+        super.init()
+    }
+
+    func setFrozen(_ frozen: Bool) {
+        stateLock.withLock { $0.frozen = frozen }
+    }
+
+    func updateState(
+        frozen: Bool,
+        winStartFrac: CGFloat = 0.0,
+        winEndFrac: CGFloat = 1.0,
+        windowFracs: [ClosedRange<CGFloat>] = [],
+        glyphPolarity: MenuBarGlyphPolarity = .lightText,
+        applyContrastGuard: Bool = true,
+        horizontalSpread: Double = TuningParameters.defaults.horizontalSpread,
+        brightnessCap: Double = TuningParameters.defaults.brightnessCap,
+        canvasAnchor: CanvasColorAnchor? = nil,
+        canvasAnchorStrength: Double = TuningParameters.defaults.canvasAnchor
+    ) {
+        let clampedStart = max(0, min(1, winStartFrac))
+        let clampedEnd = max(clampedStart, min(1, winEndFrac))
+        let clampedFracs = windowFracs.map { f -> ClosedRange<CGFloat> in
+            let lo = max(0, min(1, f.lowerBound))
+            let hi = max(lo, min(1, f.upperBound))
+            return lo...hi
+        }
+        let clampedSpread = TuningParameters.clamp(
+            horizontalSpread,
+            to: TuningParameters.horizontalSpreadRange,
+            fallback: TuningParameters.defaults.horizontalSpread
+        )
+        let clampedCap = TuningParameters.clamp(
+            brightnessCap,
+            to: TuningParameters.brightnessCapRange,
+            fallback: TuningParameters.defaults.brightnessCap
+        )
+        let clampedAnchorStrength = TuningParameters.clamp(
+            canvasAnchorStrength,
+            to: TuningParameters.canvasAnchorRange,
+            fallback: TuningParameters.defaults.canvasAnchor
+        )
+        stateLock.withLock {
+            $0.frozen = frozen
+            $0.winStartFrac = clampedStart
+            $0.winEndFrac = clampedEnd
+            $0.windowFracs = clampedFracs
+            $0.glyphPolarity = glyphPolarity
+            $0.applyContrastGuard = applyContrastGuard
+            $0.horizontalSpread = clampedSpread
+            $0.brightnessCap = clampedCap
+            $0.canvasAnchor = canvasAnchor
+            $0.canvasAnchorStrength = clampedAnchorStrength
+        }
+    }
+
+    func updateCanvasAnchor(_ anchor: CanvasColorAnchor?, strength: Double) {
+        let clampedStrength = TuningParameters.clamp(
+            strength,
+            to: TuningParameters.canvasAnchorRange,
+            fallback: TuningParameters.defaults.canvasAnchor
+        )
+        stateLock.withLock {
+            $0.canvasAnchor = anchor
+            $0.canvasAnchorStrength = clampedStrength
+        }
+    }
+
+    func start() {
+        guard geom.menuBarHeight > 0 else { return }
+        let alreadyRunning = stateLock.withLock { state -> Bool in
+            if state.running { return true }
+            state.running = true
+            state.mainBusy = false
+            return false
+        }
+        guard !alreadyRunning else { return }
+
+        Task { [weak self] in
+            guard let self else { return }
+            var createdStream: SCStream?
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(
+                    false,
+                    onScreenWindowsOnly: false
+                )
+                guard self.stateLock.withLock({ $0.running }) else { return }
+
+                guard let scDisplay = content.displays.first(where: { $0.displayID == self.geom.displayID }) else {
+                    self.stateLock.withLock { $0.running = false }
+                    return
+                }
+
+                let myPID = ProcessInfo.processInfo.processIdentifier
+                let excludedApps = content.applications.filter {
+                    $0.processID == myPID || ColorSampler.excludedOverlayBundleIDs.contains($0.bundleIdentifier)
+                }
+                let filter = SCContentFilter(
+                    display: scDisplay,
+                    excludingApplications: excludedApps,
+                    exceptingWindows: []
+                )
+
+                let stripY = min(max(0, self.geom.menuBarHeight + 2.0), max(0, self.geom.cgFrame.height - 6.0))
+                let config = SCStreamConfiguration()
+                config.sourceRect = CGRect(x: 0, y: stripY, width: self.geom.cgFrame.width, height: 6.0)
+                config.width = 384
+                config.height = 8
+                config.pixelFormat = kCVPixelFormatType_32BGRA
+                config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+                config.queueDepth = 2
+                config.showsCursor = false
+                config.capturesAudio = false
+                config.colorSpaceName = self.targetColorSpace.name ?? CGColorSpace.displayP3
+
+                let newStream = SCStream(filter: filter, configuration: config, delegate: nil)
+                try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.streamQueue)
+
+                let shouldStart = self.stateLock.withLock { state -> Bool in
+                    guard state.running else { return false }
+                    state.stream = newStream
+                    return true
+                }
+                guard shouldStart else { return }
+                createdStream = newStream
+
+                try await newStream.startCapture()
+
+                // Re-check after await: if stop() ran while startCapture() was suspended, stop immediately.
+                let stillRunning = self.stateLock.withLock { state -> Bool in
+                    if !state.running {
+                        if state.stream === newStream {
+                            state.stream = nil
+                        }
+                        return false
+                    }
+                    return true
+                }
+                if !stillRunning {
+                    try? await newStream.stopCapture()
+                }
+            } catch {
+                let failedStream = createdStream
+                self.stateLock.withLock { state in
+                    state.running = false
+                    if state.stream === failedStream {
+                        state.stream = nil
+                    }
+                }
+            }
+        }
+    }
+
+    func stop() {
+        let activeStream = stateLock.withLock { state -> SCStream? in
+            state.running = false
+            state.mainBusy = false
+            let existing = state.stream
+            state.stream = nil
+            return existing
+        }
+        if let activeStream {
+            Task {
+                try? await activeStream.stopCapture()
+            }
+        }
+    }
+
+    func stream(
+        _ stream: SCStream,
+        didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
+        of type: SCStreamOutputType
+    ) {
+        guard type == .screen, CMSampleBufferIsValid(sampleBuffer) else { return }
+
+        let (shouldProcess, winStartFrac, winEndFrac, windowFracs, glyphPolarity, applyContrastGuard, horizontalSpread, brightnessCap, canvasAnchor, canvasAnchorStrength) = stateLock.withLock { state -> (Bool, CGFloat, CGFloat, [ClosedRange<CGFloat>], MenuBarGlyphPolarity, Bool, Double, Double, CanvasColorAnchor?, Double) in
+            guard state.running, !state.frozen, !state.mainBusy else {
+                return (
+                    false,
+                    state.winStartFrac,
+                    state.winEndFrac,
+                    state.windowFracs,
+                    state.glyphPolarity,
+                    state.applyContrastGuard,
+                    state.horizontalSpread,
+                    state.brightnessCap,
+                    state.canvasAnchor,
+                    state.canvasAnchorStrength
+                )
+            }
+            return (
+                true,
+                state.winStartFrac,
+                state.winEndFrac,
+                state.windowFracs,
+                state.glyphPolarity,
+                state.applyContrastGuard,
+                state.horizontalSpread,
+                state.brightnessCap,
+                state.canvasAnchor,
+                state.canvasAnchorStrength
+            )
+        }
+        guard shouldProcess else { return }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let rawAddr = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
+        let baseAddress = rawAddr.assumingMemoryBound(to: UInt8.self)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        guard width >= 16, height >= 2, bytesPerRow >= width * 4 else { return }
+
+        // Slice strictly to the active top window union span so non-fullscreen windows don't bleed wallpaper.
+        let col0 = max(0, min(width - 1, Int(floor(winStartFrac * CGFloat(width)))))
+        let col1 = max(col0, min(width, Int(ceil(winEndFrac * CGFloat(width)))))
+        let sliceWidth = col1 - col0
+        guard sliceWidth >= 16 else { return }
+
+        let sliceWidthPt = geom.cgFrame.width * max(0.01, winEndFrac - winStartFrac)
+        guard let appearance = ColorSampler.analyzePixelBuffer(
+            baseAddress: baseAddress.advanced(by: col0 * 4),
+            bytesPerRow: bytesPerRow,
+            width: sliceWidth,
+            height: height,
+            isBGRA: true,
+            stripWidthPt: sliceWidthPt,
+            xStartFrac: winStartFrac,
+            xEndFrac: winEndFrac,
+            windowFracs: windowFracs,
+            colorSpace: targetColorSpace,
+            colorSpaceTag: "stream=60fps",
+            glyphPolarity: glyphPolarity,
+            applyContrastGuard: applyContrastGuard,
+            horizontalSpread: horizontalSpread,
+            brightnessCap: brightnessCap,
+            canvasAnchor: canvasAnchor,
+            canvasAnchorStrength: canvasAnchorStrength
+        ) else {
+            return
+        }
+
+        let acquired = stateLock.withLock { state -> Bool in
+            guard state.running, !state.mainBusy else { return false }
+            state.mainBusy = true
+            return true
+        }
+        guard acquired else { return }
+
+        let callback = onSample
+        Task { @MainActor [weak self] in
+            callback(appearance)
+            self?.stateLock.withLock { $0.mainBusy = false }
+        }
+    }
+}

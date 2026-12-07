@@ -1,0 +1,1 @@
+"NSScreenCaptureUsageDescription" = "Melisma needs Screen Recording permission to sample the top edge color of the active window and seamlessly match the menu bar. All processing stays on-device with zero network access.";

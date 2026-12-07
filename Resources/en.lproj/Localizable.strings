@@ -1,0 +1,60 @@
+/* Glyph polarity */
+"polarity.lightText" = "Light Text";
+"polarity.darkText" = "Dark Text";
+
+/* Live status */
+"status.idle" = "Idle";
+"status.paused" = "Paused";
+"status.noTopWindow" = "No Top Window";
+"status.menuBarHidden" = "Menu Bar Hidden";
+"status.waitingPermission" = "Awaiting Permission";
+"status.sampling" = "Sampling";
+
+/* Fill modes */
+"fillMode.ambient.title" = "Ambient Match";
+"fillMode.ambient.short" = "Ambient";
+"fillMode.pureBlack.title" = "Pure Black";
+"fillMode.pureBlack.short" = "OLED Black";
+"fillMode.paused.title" = "Paused";
+"fillMode.paused.short" = "Pause";
+
+/* Sync engines */
+"syncEngine.label" = "Sync Engine";
+"syncEngine.scrollBurst.short" = "Smart Burst";
+"syncEngine.scrollBurst.help" = "30fps adaptive burst on scroll or click with zero recording indicator.";
+"syncEngine.realtimeStream.short" = "60fps Stream";
+"syncEngine.realtimeStream.notice" = "macOS displays its screen-recording indicator while 60fps Stream is active.";
+
+/* Contrast policies */
+"contrastPolicy.adaptiveContrast" = "Preserve Color";
+"contrastPolicy.exactRaw" = "Exact Raw";
+"contrastPolicy.transparent" = "Transparent";
+"contrastPolicy.darkTint" = "Dark Tint";
+"contrastPolicy.pureBlack" = "Pure Black";
+
+/* Toggles */
+"toggle.on" = "On";
+"toggle.off" = "Off";
+
+/* Tuning sliders */
+"tuning.topOpacity" = "Top Opacity";
+"tuning.horizontalSpread" = "Horizontal Spread";
+"tuning.emaFactor" = "Temporal Smoothing (EMA)";
+"tuning.transitionDuration" = "Transition Speed";
+"tuning.brightnessCap" = "Brightness Cap";
+"tuning.canvasAnchor" = "Canvas Anchor";
+"tuning.canvasAnchor.help" = "Anchors menu bar brightness to the window canvas while gently tinting with live top-edge colors.";
+
+/* Options */
+"options.contrastPolicy" = "Bright Windows";
+"options.topCornerSeam" = "Top Corner Seam (28pt)";
+"options.bottomCornerSeam" = "Bottom Corner Seam (32pt)";
+"options.launchAtLogin" = "Launch at Login";
+
+/* Permission & footer */
+"permission.grant" = "Grant Screen Recording";
+"permission.restart" = "Restart";
+"permission.restart.help" = "Restart Melisma after enabling Screen Recording in System Settings.";
+"footer.reset" = "Reset";
+"footer.checkUpdates" = "Check for Updates on GitHub";
+"footer.quit" = "Quit";

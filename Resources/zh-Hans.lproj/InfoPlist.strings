@@ -1,0 +1,1 @@
+"NSScreenCaptureUsageDescription" = "Melisma 需要屏幕录制权限以提取当前窗口顶部的边缘色彩，使其与菜单栏自然融合。所有处理均在本地完成，不进行任何网络通信。";

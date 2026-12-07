@@ -1,0 +1,16 @@
+# Build & release artifacts
+build/
+dist/
+*.dmg
+*.sha256
+*.zip
+
+# macOS & IDE metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+*.xcuserstate
+xcuserdata/
+.swiftpm/
+.build/
+.impeccable/

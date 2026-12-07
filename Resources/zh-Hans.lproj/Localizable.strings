@@ -1,0 +1,60 @@
+/* Glyph polarity */
+"polarity.lightText" = "白色文字";
+"polarity.darkText" = "黑色文字";
+
+/* Live status */
+"status.idle" = "待机中";
+"status.paused" = "已暂停";
+"status.noTopWindow" = "无贴顶窗口";
+"status.menuBarHidden" = "菜单栏已隐藏";
+"status.waitingPermission" = "等待权限";
+"status.sampling" = "采样中";
+
+/* Fill modes */
+"fillMode.ambient.title" = "环境色匹配";
+"fillMode.ambient.short" = "环境色";
+"fillMode.pureBlack.title" = "纯黑";
+"fillMode.pureBlack.short" = "OLED 纯黑";
+"fillMode.paused.title" = "已暂停";
+"fillMode.paused.short" = "暂停";
+
+/* Sync engines */
+"syncEngine.label" = "同步引擎";
+"syncEngine.scrollBurst.short" = "智能突发";
+"syncEngine.scrollBurst.help" = "滚动或点击时以 30fps 响应，不会触发 macOS 录屏指示器。";
+"syncEngine.realtimeStream.short" = "60fps 串流";
+"syncEngine.realtimeStream.notice" = "开启 60fps 串流时，macOS 会显示系统录屏指示器。";
+
+/* Contrast policies */
+"contrastPolicy.adaptiveContrast" = "保留色彩";
+"contrastPolicy.exactRaw" = "原始色彩";
+"contrastPolicy.transparent" = "透明";
+"contrastPolicy.darkTint" = "深色着染";
+"contrastPolicy.pureBlack" = "纯黑";
+
+/* Toggles */
+"toggle.on" = "开启";
+"toggle.off" = "关闭";
+
+/* Tuning sliders */
+"tuning.topOpacity" = "顶部不透明度";
+"tuning.horizontalSpread" = "水平扩散 (模糊)";
+"tuning.emaFactor" = "时间平滑 (EMA)";
+"tuning.transitionDuration" = "过渡速度";
+"tuning.brightnessCap" = "亮度上限 (可读性)";
+"tuning.canvasAnchor" = "画布色锚定";
+"tuning.canvasAnchor.help" = "将菜单栏亮度锚定到窗口底色，同时以液态玻璃质感叠加顶部边缘的实时色调。";
+
+/* Options */
+"options.contrastPolicy" = "浅色窗口处理";
+"options.topCornerSeam" = "顶部圆角 (28pt)";
+"options.bottomCornerSeam" = "底部圆角 (32pt)";
+"options.launchAtLogin" = "登录时自动启动";
+
+/* Permission & footer */
+"permission.grant" = "授予录屏权限";
+"permission.restart" = "重启";
+"permission.restart.help" = "在系统设置中开启录屏权限后重新启动 Melisma。";
+"footer.reset" = "恢复默认";
+"footer.checkUpdates" = "在 GitHub 检查更新";
+"footer.quit" = "退出";
