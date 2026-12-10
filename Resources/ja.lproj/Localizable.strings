@@ -56,5 +56,18 @@
 "permission.restart" = "再起動";
 "permission.restart.help" = "システム設定で画面収録を許可したあと、Melismaを再起動します。";
 "footer.reset" = "リセット";
-"footer.checkUpdates" = "GitHubでアップデートを確認";
+"footer.checkUpdates" = "アップデートを確認";
 "footer.quit" = "終了";
+
+/* In-app updater */
+"update.check" = "アップデートを確認";
+"update.checking" = "確認中…";
+"update.upToDate" = "最新バージョンです";
+"update.available" = "v%@ が利用可能";
+"update.install" = "アップデートして再起動";
+"update.downloading" = "ダウンロード中… %d%%";
+"update.verifying" = "検証中…";
+"update.installing" = "インストール中…";
+"update.failed" = "アップデートに失敗しました";
+"update.openReleases" = "Releases を開く";
+"update.readOnlyFallback" = "DMG を開きました — Melisma をアプリケーションフォルダへドラッグしてください。";

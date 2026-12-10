@@ -43,6 +43,7 @@ swiftc \
   -framework CoreGraphics \
   -framework CoreMedia \
   -framework CoreVideo \
+  -framework CryptoKit \
   -framework QuartzCore \
   -framework ScreenCaptureKit \
   -framework ServiceManagement \
@@ -52,6 +53,7 @@ swiftc \
   "$ROOT/Sources/ControlPopover.swift" \
   "$ROOT/Sources/LiveColorStream.swift" \
   "$ROOT/Sources/Localization.swift" \
+  "$ROOT/Sources/UpdateChecker.swift" \
   "$ROOT/Sources/main.swift" \
   -o "$BIN_DIR/$APP_NAME"
 
@@ -94,6 +96,7 @@ STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 cp -R "$APP_DIR" "$STAGE_DIR/${APP_NAME}.app"
 ln -s /Applications "$STAGE_DIR/Applications"
+touch "$STAGE_DIR/.metadata_never_index"
 
 echo "Creating DMG: $DMG_PATH"
 hdiutil create \

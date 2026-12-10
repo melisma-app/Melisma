@@ -232,6 +232,7 @@ final class PopoverViewModel: ObservableObject {
     @Published var liveSubtitle: String = L("status.idle")
     @Published var liveSwatchColor: CGColor = CGColor(gray: 0.08, alpha: 1.0)
     @Published var isTransparentSwatch: Bool = false
+    @Published var updateState: UpdateState = .idle
 
     var onToggleActive: (() -> Void)?
     var onFillModeChange: ((FillMode) -> Void)?
@@ -243,6 +244,8 @@ final class PopoverViewModel: ObservableObject {
     var onToggleLaunchAtLogin: (() -> Void)?
     var onRequestPermission: (() -> Void)?
     var onRestartApp: (() -> Void)?
+    var onCheckForUpdates: (() -> Void)?
+    var onInstallUpdate: ((UpdateRelease) -> Void)?
     var onOpenReleases: (() -> Void)?
     var onResetDefaults: (() -> Void)?
     var onQuit: (() -> Void)?
@@ -584,8 +587,187 @@ struct ControlPopoverView: View {
     }
 
     private var appVersionLabel: String {
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0"
         return "v\(ver)"
+    }
+
+    private var isUpdateBusy: Bool {
+        switch model.updateState {
+        case .checking, .downloading, .verifying, .installing:
+            return true
+        default:
+            return false
+        }
+    }
+
+    @ViewBuilder
+    private var updateStatusStrip: some View {
+        switch model.updateState {
+        case .idle:
+            EmptyView()
+
+        case .checking:
+            HStack(spacing: 7) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text(L("update.checking"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .liquidGlassCard(cornerRadius: 12)
+
+        case .upToDate:
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.green)
+                Text(L("update.upToDate"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.primary)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .liquidGlassCard(cornerRadius: 12)
+
+        case .available(let release):
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.blue)
+                    Text(String(format: L("update.available"), release.version))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer()
+                }
+                HStack(spacing: 6) {
+                    Button {
+                        model.onInstallUpdate?(release)
+                    } label: {
+                        Text(L("update.install"))
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5.5)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .liquidGlassCapsule(interactive: true, tint: Color.accentColor.opacity(0.24))
+
+                    Button {
+                        model.onOpenReleases?()
+                    } label: {
+                        Text(L("update.openReleases"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5.5)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .liquidGlassCapsule(interactive: true)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .liquidGlassCard(cornerRadius: 12)
+
+        case .downloading(let progress):
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text(String(format: L("update.downloading"), Int(round(progress * 100))))
+                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.primary)
+                    Spacer()
+                }
+                ProgressView(value: progress, total: 1.0)
+                    .controlSize(.small)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .liquidGlassCard(cornerRadius: 12)
+
+        case .verifying:
+            HStack(spacing: 7) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text(L("update.verifying"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .liquidGlassCard(cornerRadius: 12)
+
+        case .installing:
+            HStack(spacing: 7) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text(L("update.installing"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .liquidGlassCard(cornerRadius: 12)
+
+        case .manualInstallRequired:
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "externaldrive.badge.checkmark")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.blue)
+                    .padding(.top, 1)
+                Text(L("update.readOnlyFallback"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .liquidGlassCard(cornerRadius: 12)
+
+        case .failed(let message):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.orange)
+                    Text(L("update.failed"))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Button {
+                        model.onOpenReleases?()
+                    } label: {
+                        Text(L("update.openReleases"))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .liquidGlassCapsule(interactive: true)
+                }
+                if !message.isEmpty {
+                    Text(message)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .liquidGlassCard(cornerRadius: 12)
+        }
     }
 
     private var footerSection: some View {
@@ -626,6 +808,8 @@ struct ControlPopoverView: View {
                 }
             }
 
+            updateStatusStrip
+
             HStack(spacing: 8) {
                 Button {
                     model.onResetDefaults?()
@@ -642,16 +826,24 @@ struct ControlPopoverView: View {
                 Spacer()
 
                 Button {
-                    model.onOpenReleases?()
+                    model.onCheckForUpdates?()
                 } label: {
-                    Text(appVersionLabel)
-                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 4)
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 9.5, weight: .medium))
+                        Text(appVersionLabel)
+                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .disabled(isUpdateBusy)
                 .help(L("footer.checkUpdates"))
+                .accessibilityLabel(L("update.check"))
+                .liquidGlassCapsule(interactive: true)
 
                 Spacer()
 

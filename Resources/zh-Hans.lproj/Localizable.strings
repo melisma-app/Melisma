@@ -56,5 +56,18 @@
 "permission.restart" = "重启";
 "permission.restart.help" = "在系统设置中开启录屏权限后重新启动 Melisma。";
 "footer.reset" = "恢复默认";
-"footer.checkUpdates" = "在 GitHub 检查更新";
+"footer.checkUpdates" = "检查更新";
 "footer.quit" = "退出";
+
+/* In-app updater */
+"update.check" = "检查更新";
+"update.checking" = "正在检查…";
+"update.upToDate" = "已是最新版本";
+"update.available" = "发现新版本 v%@";
+"update.install" = "更新并重启";
+"update.downloading" = "正在下载… %d%%";
+"update.verifying" = "正在校验…";
+"update.installing" = "正在安装…";
+"update.failed" = "更新失败";
+"update.openReleases" = "打开 Releases";
+"update.readOnlyFallback" = "已打开 DMG — 请将 Melisma 拖入应用程序文件夹。";

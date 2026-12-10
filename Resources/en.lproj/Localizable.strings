@@ -56,5 +56,18 @@
 "permission.restart" = "Restart";
 "permission.restart.help" = "Restart Melisma after enabling Screen Recording in System Settings.";
 "footer.reset" = "Reset";
-"footer.checkUpdates" = "Check for Updates on GitHub";
+"footer.checkUpdates" = "Check for Updates";
 "footer.quit" = "Quit";
+
+/* In-app updater */
+"update.check" = "Check for Updates";
+"update.checking" = "Checking…";
+"update.upToDate" = "Up to Date";
+"update.available" = "v%@ Available";
+"update.install" = "Update & Relaunch";
+"update.downloading" = "Downloading… %d%%";
+"update.verifying" = "Verifying…";
+"update.installing" = "Installing…";
+"update.failed" = "Update Failed";
+"update.openReleases" = "Open Releases";
+"update.readOnlyFallback" = "Opened DMG — drag Melisma into Applications.";

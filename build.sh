@@ -30,6 +30,7 @@ swiftc \
   -framework CoreGraphics \
   -framework CoreMedia \
   -framework CoreVideo \
+  -framework CryptoKit \
   -framework QuartzCore \
   -framework ScreenCaptureKit \
   -framework ServiceManagement \
@@ -39,14 +40,18 @@ swiftc \
   "$ROOT/Sources/ControlPopover.swift" \
   "$ROOT/Sources/LiveColorStream.swift" \
   "$ROOT/Sources/Localization.swift" \
+  "$ROOT/Sources/UpdateChecker.swift" \
   "$ROOT/Sources/main.swift" \
   -o "$BIN_DIR/Melisma"
 
-SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development|Developer ID Application/{print $2; exit}')"
+SIGN_ID="${SIGN_IDENTITY:-}"
+if [[ -z "$SIGN_ID" ]]; then
+  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development|Developer ID Application/{print $2; exit}')"
+fi
 if [[ -z "$SIGN_ID" ]]; then
   SIGN_ID="$(security find-identity -p codesigning 2>/dev/null | awk -F'"' '/Melisma Dev/{print $2; exit}')"
 fi
-if [[ -n "$SIGN_ID" ]]; then
+if [[ -n "$SIGN_ID" && "$SIGN_ID" != "-" ]]; then
   codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
   echo "Signed with identity: $SIGN_ID"
 else

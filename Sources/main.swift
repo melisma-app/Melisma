@@ -48,7 +48,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private let sampler = ColorSampler()
     private let settingsStore = SettingsStore()
+    private let updateChecker = UpdateChecker()
     private let popoverModel = PopoverViewModel()
+    private var updateTask: Task<Void, Never>?
+    private var upToDateResetTask: Task<Void, Never>?
     private var controlPopover: NSPopover?
     private var overlays: [CGDirectDisplayID: DisplayOverlay] = [:]
     private var liveStreams: [CGDirectDisplayID: LiveColorStream] = [:]
@@ -66,6 +69,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let lightLuminanceThreshold: CGFloat = 0.52
 
     private var pollTimer: Timer?
+    private var currentPollInterval: TimeInterval = 0
+    private var fastPollUntil: Date = .distantPast
     private var burstTimer: Timer?
     private var globalEventMonitor: Any?
     private var appearanceObservation: NSKeyValueObservation?
@@ -110,6 +115,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var lastLoggedState: String = ""
     #endif
     private var activeSummary: String = L("status.idle")
+    private var activeSwatchColor: CGColor = CGColor(gray: 0.08, alpha: 1.0)
+    private var activeSwatchColorKey: UInt32 = ColorSampler.quantizedColorKey(CGColor(gray: 0.08, alpha: 1.0))
+    private var activeSwatchIsTransparent: Bool = false
+    private var publishedSwatchColorKey: UInt32 = ColorSampler.quantizedColorKey(CGColor(gray: 0.08, alpha: 1.0))
 
     private var isSuspended: Bool {
         isScreenSleeping || isScreenLocked || isSessionInactive
@@ -142,6 +151,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             CGRequestScreenCaptureAccess()
         }
 
+        extendFastPoll(for: 2.5, reschedule: false)
         startPollTimerIfNeeded()
         refreshAllDisplays(forceSample: true)
     }
@@ -181,21 +191,62 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return true
     }
 
+    private func desiredPollInterval(now: Date) -> TimeInterval {
+        let isActive = now < fastPollUntil || now < burstUntil || now < knobPreviewUntil || now < themeTransitionUntil
+        if isActive {
+            return 0.10
+        }
+        return ProcessInfo.processInfo.isLowPowerModeEnabled ? 0.80 : 0.50
+    }
+
+    private func extendFastPoll(for duration: TimeInterval = 2.5, reschedule: Bool = true) {
+        let now = Date()
+        let nextUntil = now.addingTimeInterval(duration)
+        if nextUntil > fastPollUntil {
+            fastPollUntil = nextUntil
+        }
+        if reschedule {
+            reschedulePollTimerIfNeeded(now: now)
+        }
+    }
+
     private func startPollTimerIfNeeded() {
-        guard !isSuspended, pollTimer == nil else { return }
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
+        guard !isSuspended, fillMode != .paused else { return }
+        reschedulePollTimerIfNeeded(now: Date())
+    }
+
+    private func stopPollTimer() {
+        pollTimer?.invalidate()
+        pollTimer = nil
+        currentPollInterval = 0
+    }
+
+    private func reschedulePollTimerIfNeeded(now: Date) {
+        guard !isSuspended, fillMode != .paused else {
+            stopPollTimer()
+            return
+        }
+        let target = desiredPollInterval(now: now)
+        if pollTimer != nil && abs(currentPollInterval - target) < 0.005 {
+            return
+        }
+        pollTimer?.invalidate()
+        currentPollInterval = target
+        let timer = Timer.scheduledTimer(withTimeInterval: target, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refreshAllDisplays(forceSample: false)
             }
         }
+        timer.tolerance = (target <= 0.12) ? 0.015 : min(0.15, target * 0.2)
+        pollTimer = timer
     }
 
     private func suspendProcessing() {
-        pollTimer?.invalidate()
-        pollTimer = nil
+        stopPollTimer()
         stopBurstTimer()
         burstTargets.removeAll()
         burstUntil = .distantPast
+        fastPollUntil = .distantPast
         pendingResampleWorkItem?.cancel()
         pendingResampleWorkItem = nil
         pendingThemePolarityWorkItem?.cancel()
@@ -205,6 +256,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func resumeProcessingIfActive() {
         guard !isSuspended else { return }
+        extendFastPoll(for: 2.5, reschedule: false)
         startPollTimerIfNeeded()
         unchangedBurstCount.removeAll()
         refreshDisplayPolarities(forceSecondary: true)
@@ -226,9 +278,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func registerPassiveScrollMonitor() {
-        globalEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.scrollWheel, .leftMouseUp]) { [weak self] _ in
+        globalEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown, .leftMouseUp]) { [weak self] event in
+            let eventType = event.type
             Task { @MainActor in
-                self?.handleScrollOrClickBurst()
+                guard let self else { return }
+                self.extendFastPoll(for: 2.5)
+                if eventType == .scrollWheel || eventType == .leftMouseUp {
+                    self.handleScrollOrClickBurst()
+                }
             }
         }
     }
@@ -495,6 +552,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popoverModel.onRestartApp = { [weak self] in
             self?.relaunchApp()
         }
+        popoverModel.onCheckForUpdates = { [weak self] in
+            self?.checkForUpdates()
+        }
+        popoverModel.onInstallUpdate = { [weak self] release in
+            self?.installUpdate(release)
+        }
         popoverModel.onOpenReleases = { [weak self] in
             self?.openReleasesPage()
         }
@@ -532,15 +595,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func syncPopoverModelState() {
-        popoverModel.fillMode = fillMode
-        popoverModel.syncEngine = syncEngine
-        popoverModel.contrastPolicy = contrastPolicy
-        popoverModel.fillCornerSeam = fillCornerSeam
-        popoverModel.fillBottomSeam = fillBottomSeam
-        popoverModel.tuning = tuning
-        popoverModel.hasPermission = lastHasPermission
-        popoverModel.launchAtLogin = (SMAppService.mainApp.status == .enabled)
-        popoverModel.liveSubtitle = activeSummary
+        if popoverModel.fillMode != fillMode { popoverModel.fillMode = fillMode }
+        if popoverModel.syncEngine != syncEngine { popoverModel.syncEngine = syncEngine }
+        if popoverModel.contrastPolicy != contrastPolicy { popoverModel.contrastPolicy = contrastPolicy }
+        if popoverModel.fillCornerSeam != fillCornerSeam { popoverModel.fillCornerSeam = fillCornerSeam }
+        if popoverModel.fillBottomSeam != fillBottomSeam { popoverModel.fillBottomSeam = fillBottomSeam }
+        if popoverModel.tuning != tuning { popoverModel.tuning = tuning }
+        if popoverModel.hasPermission != lastHasPermission { popoverModel.hasPermission = lastHasPermission }
+        let loginEnabled = (SMAppService.mainApp.status == .enabled)
+        if popoverModel.launchAtLogin != loginEnabled { popoverModel.launchAtLogin = loginEnabled }
+        if popoverModel.liveSubtitle != activeSummary { popoverModel.liveSubtitle = activeSummary }
+        if publishedSwatchColorKey != activeSwatchColorKey {
+            publishedSwatchColorKey = activeSwatchColorKey
+            popoverModel.liveSwatchColor = activeSwatchColor
+        }
+        if popoverModel.isTransparentSwatch != activeSwatchIsTransparent {
+            popoverModel.isTransparentSwatch = activeSwatchIsTransparent
+        }
     }
 
     private func loadSettings() {
@@ -579,8 +650,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func relaunchApp() {
         stopAllLiveStreams()
         stopBurstTimer()
-        pollTimer?.invalidate()
-        pollTimer = nil
+        stopPollTimer()
         for (_, entry) in overlays {
             entry.topWindow?.orderOut(nil)
             entry.bottomWindow.orderOut(nil)
@@ -597,10 +667,76 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func openReleasesPage() {
-        if let url = URL(string: "https://github.com/melisma-app/Melisma/releases") {
-            NSWorkspace.shared.open(url)
+    private var currentAppVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0"
+    }
+
+    private func checkForUpdates() {
+        switch popoverModel.updateState {
+        case .checking, .downloading, .verifying, .installing:
+            return
+        default:
+            break
         }
+        upToDateResetTask?.cancel()
+        upToDateResetTask = nil
+        popoverModel.updateState = .checking
+        let version = currentAppVersion
+        let checker = updateChecker
+        updateTask?.cancel()
+        updateTask = Task { [weak self] in
+            do {
+                let nextState = try await checker.checkForUpdates(currentVersion: version)
+                await MainActor.run {
+                    guard let self else { return }
+                    self.popoverModel.updateState = nextState
+                    if nextState == .upToDate {
+                        self.upToDateResetTask?.cancel()
+                        self.upToDateResetTask = Task { @MainActor [weak self] in
+                            try? await Task.sleep(nanoseconds: 4_000_000_000)
+                            guard let self, !Task.isCancelled else { return }
+                            if self.popoverModel.updateState == .upToDate {
+                                self.popoverModel.updateState = .idle
+                            }
+                        }
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    guard let self else { return }
+                    self.popoverModel.updateState = .failed(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func installUpdate(_ release: UpdateRelease) {
+        switch popoverModel.updateState {
+        case .downloading, .verifying, .installing:
+            return
+        default:
+            break
+        }
+        upToDateResetTask?.cancel()
+        upToDateResetTask = nil
+        let version = currentAppVersion
+        let checker = updateChecker
+        updateTask?.cancel()
+        updateTask = Task { [weak self] in
+            await checker.downloadAndInstall(release, currentVersion: version) { @MainActor state in
+                self?.popoverModel.updateState = state
+            }
+        }
+    }
+
+    private func openReleasesPage() {
+        let targetURL: URL
+        if case .available(let release) = popoverModel.updateState {
+            targetURL = release.releasePageURL
+        } else {
+            targetURL = UpdateChecker.fallbackReleasesPageURL
+        }
+        NSWorkspace.shared.open(targetURL)
     }
 
     private func toggleActiveMode() {
@@ -626,6 +762,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         saveSettings()
         syncPopoverModelState()
         syncLiveStreams()
+        if mode == .paused {
+            stopPollTimer()
+        } else {
+            extendFastPoll(for: 2.5, reschedule: false)
+            startPollTimerIfNeeded()
+        }
         refreshAllDisplays(forceSample: forceSample)
     }
 
@@ -780,6 +922,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         invalidateColorCaches()
         syncPopoverModelState()
         syncLiveStreams()
+        extendFastPoll(for: 2.5, reschedule: false)
+        startPollTimerIfNeeded()
         refreshAllDisplays(forceSample: true)
     }
 
@@ -909,6 +1053,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         wsCenter.addObserver(self, selector: #selector(handleSessionResignActive), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
         wsCenter.addObserver(self, selector: #selector(handleSessionBecomeActive), name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleScreenChange), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handlePowerStateChange), name: .NSProcessInfoPowerStateDidChange, object: nil)
         let distCenter = DistributedNotificationCenter.default()
         distCenter.addObserver(
             self,
@@ -928,6 +1073,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             name: Notification.Name("com.apple.screenIsUnlocked"),
             object: nil
         )
+    }
+
+    @objc nonisolated private func handlePowerStateChange() {
+        Task { @MainActor [weak self] in
+            self?.reschedulePollTimerIfNeeded(now: Date())
+        }
     }
 
     @objc private func handleScreensDidSleep() {
@@ -963,6 +1114,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc private func handleWorkspaceChange() {
         guard !isSuspended else { return }
+        extendFastPoll(for: 2.5)
         unchangedBurstCount.removeAll()
         if Date().timeIntervalSince(lastWallpaperSampleTime) >= 8.0 {
             refreshDisplayPolarities(forceSecondary: true)
@@ -977,6 +1129,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc private func handleSpaceChange() {
         guard !isSuspended else { return }
+        extendFastPoll(for: 2.5)
         invalidateColorCaches()
         canvasAnchors.removeAll()
         lastCanvasSampleTime.removeAll()
@@ -988,6 +1141,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc private func handleThemeChange() {
         themeTransitionUntil = Date().addingTimeInterval(1.6)
+        extendFastPoll(for: 2.5)
         // Drop stale per-window/cached colors while keeping `displayedAppearance` as the smooth
         // crossfade starting point so the menu bar transitions seamlessly rather than flashing.
         cachedAppearances.removeAll()
@@ -1019,6 +1173,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         stopBurstTimer()
         burstTargets.removeAll()
         stopAllLiveStreams()
+        extendFastPoll(for: 2.5)
         Task {
             await sampler.invalidateFilters()
         }
@@ -1077,10 +1232,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         swatchColor: CGColor,
         isTransparent: Bool = false
     ) {
+        let colorKey = ColorSampler.quantizedColorKey(swatchColor)
         activeSummary = summary
-        popoverModel.liveSubtitle = summary
-        popoverModel.liveSwatchColor = swatchColor
-        popoverModel.isTransparentSwatch = isTransparent
+        activeSwatchColor = swatchColor
+        activeSwatchColorKey = colorKey
+        activeSwatchIsTransparent = isTransparent
+
+        guard controlPopover?.isShown == true else { return }
+        if popoverModel.liveSubtitle != summary {
+            popoverModel.liveSubtitle = summary
+        }
+        if publishedSwatchColorKey != colorKey {
+            publishedSwatchColorKey = colorKey
+            popoverModel.liveSwatchColor = swatchColor
+        }
+        if popoverModel.isTransparentSwatch != isTransparent {
+            popoverModel.isTransparentSwatch = isTransparent
+        }
     }
 
     private func combinedOwnerName(for windows: [TopWindowCandidate]) -> String {
@@ -1254,7 +1422,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
 
         let now = Date()
-        let minInterval: TimeInterval = ProcessInfo.processInfo.isLowPowerModeEnabled ? 1.5 : 0.85
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        let isBurstOrTransition = (now < burstUntil || now < themeTransitionUntil || now < knobPreviewUntil)
+        let minInterval: TimeInterval = isBurstOrTransition
+            ? (lowPower ? 2.0 : 1.0)
+            : (lowPower ? 12.0 : 8.0)
         let elapsed = now.timeIntervalSince(lastCanvasSampleTime[displayID] ?? .distantPast)
         guard force || isWindowSwitch || canvasAnchors[displayID] == nil || elapsed >= minInterval else {
             return
@@ -1463,6 +1635,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let isPrimaryScreen = isButtonScreen(geom.screen) || overlays.count == 1
 
             if snapshot.missionControlActive {
+                extendFastPoll(for: 2.5, reschedule: false)
                 burstTargets.removeValue(forKey: displayID)
                 liveStreams[displayID]?.setFrozen(true)
                 let clearColor = CGColor(gray: 0, alpha: 0)
@@ -1622,6 +1795,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
             let changedWindow = lastSampledLayout[displayID] != orderedIDs
             let changedBounds = lastSampledBounds[displayID] != boundsList
+            if changedWindow || changedBounds {
+                extendFastPoll(for: 2.5, reschedule: false)
+            }
             if changedWindow {
                 canvasAnchors[displayID] = canvasAnchorCache[layoutKey]
             }
@@ -1726,7 +1902,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 isFrozen: samplingFrozen
             )
 
-            // Smart Adaptive Burst: 30fps (33ms) active -> 4fps (250ms) unchanged backoff; 1.2s (2.0s LPM) deep idle.
+            // Smart Adaptive Burst: 30fps (33ms) active -> 4fps (250ms) unchanged backoff;
+            // deep idle backs off 1.5s -> 3.0s -> 6.0s (2.5s -> 5.0s -> 10.0s LPM) when unchanged.
             let elapsed = now.timeIntervalSince(lastSampleTime[displayID] ?? .distantPast)
             let shouldSample: Bool
             if forceSample || changedWindow || changedBounds {
@@ -1734,7 +1911,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             } else if now < burstUntil, burstTimer != nil {
                 shouldSample = false
             } else {
-                let idleInterval: TimeInterval = ProcessInfo.processInfo.isLowPowerModeEnabled ? 2.0 : 1.2
+                let unchanged = unchangedBurstCount[displayID] ?? 0
+                let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+                let idleInterval: TimeInterval
+                if unchanged == 0 {
+                    idleInterval = lowPower ? 2.5 : 1.5
+                } else if unchanged < 3 {
+                    idleInterval = lowPower ? 5.0 : 3.0
+                } else {
+                    idleInterval = lowPower ? 10.0 : 6.0
+                }
                 shouldSample = elapsed >= idleInterval
             }
 
@@ -1823,6 +2009,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             swatchColor: primarySwatch,
             isTransparent: primaryTransparent
         )
+        reschedulePollTimerIfNeeded(now: now)
     }
 
     private func finishOneShotSample(

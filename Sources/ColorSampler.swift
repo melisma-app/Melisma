@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import ScreenCaptureKit
+import os
 
 struct TuningParameters: Equatable, Sendable {
     static let topOpacityRange: ClosedRange<Double> = 0.70...1.00
@@ -381,6 +382,35 @@ struct SampledAppearance {
 }
 
 enum WindowInspector {
+    private struct BundleCacheEntry {
+        let ownerName: String
+        let bundleID: String
+        let timestamp: TimeInterval
+    }
+
+    private static let pidBundleCacheLock = OSAllocatedUnfairLock(initialState: [pid_t: BundleCacheEntry]())
+    private static let pidBundleCacheTTL: TimeInterval = 60.0
+
+    private static func cachedBundleIdentifier(for pid: pid_t, ownerName: String, now: TimeInterval) -> String {
+        if let cached = pidBundleCacheLock.withLock({ cache -> String? in
+            guard let entry = cache[pid],
+                  entry.ownerName == ownerName,
+                  now - entry.timestamp < pidBundleCacheTTL
+            else { return nil }
+            return entry.bundleID
+        }) {
+            return cached
+        }
+        let resolved = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+        pidBundleCacheLock.withLock { cache in
+            if cache.count >= 256 {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[pid] = BundleCacheEntry(ownerName: ownerName, bundleID: resolved, timestamp: now)
+        }
+        return resolved
+    }
+
     static func snapshot(on geom: ScreenGeometry) -> DisplayWindowSnapshot {
         guard let rawList = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
@@ -404,7 +434,7 @@ enum WindowInspector {
         var missionControlActive = false
         var overlayBlocksCapture = false
         var activeSystemOverlayPIDs: Set<pid_t> = []
-        var pidBundleCache: [pid_t: String] = [:]
+        let cacheNow = ProcessInfo.processInfo.systemUptime
 
         for info in rawList {
             guard
@@ -422,14 +452,7 @@ enum WindowInspector {
             if layer >= 21 && alpha > 0.5 && ownerName != "Window Server" {
                 let fullInter = bounds.intersection(geom.cgFrame)
                 if !fullInter.isEmpty {
-                    let bundleID: String
-                    if let cached = pidBundleCache[pid] {
-                        bundleID = cached
-                    } else {
-                        let resolved = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
-                        pidBundleCache[pid] = resolved
-                        bundleID = resolved
-                    }
+                    let bundleID = cachedBundleIdentifier(for: pid, ownerName: ownerName, now: cacheNow)
 
                     let isExcludedSystemOverlay = ColorSampler.excludedOverlayBundleIDs.contains(bundleID)
                     if isExcludedSystemOverlay {
@@ -1949,11 +1972,15 @@ actor ColorSampler {
 
     static func quantizedColorKey(_ color: CGColor) -> UInt32 {
         guard let comps = color.components, !comps.isEmpty else { return 0 }
+        let ai = UInt32(max(0, min(255, Int(round(Double(color.alpha) * 255.0)))) >> 1)
+        let rgbKey: UInt32
         if comps.count >= 3 {
-            return quantizedRGBKey(r: Double(comps[0]), g: Double(comps[1]), b: Double(comps[2]))
+            rgbKey = quantizedRGBKey(r: Double(comps[0]), g: Double(comps[1]), b: Double(comps[2]))
+        } else {
+            let g = Double(comps[0])
+            rgbKey = quantizedRGBKey(r: g, g: g, b: g)
         }
-        let g = Double(comps[0])
-        return quantizedRGBKey(r: g, g: g, b: g)
+        return (ai << 21) | rgbKey
     }
 
     private static func hexString(r: Double, g: Double, b: Double) -> String {
