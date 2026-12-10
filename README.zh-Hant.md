@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://melisma-app.github.io/Melisma/">官網與互動預覽</a> ·
-  <a href="https://github.com/melisma-app/Melisma/releases/latest">下載 v1.0.0</a> ·
+  <a href="https://github.com/melisma-app/Melisma/releases/latest">下載 v1.1.0</a> ·
   <a href="#安裝方式">Homebrew</a> ·
   <a href="#隱私權說明">隱私權說明</a>
 </p>
@@ -54,7 +54,7 @@ Melisma 會在顯示器原生色域下取樣目前作用中視窗的頂部邊緣
   - **60fps 串流**：可選的連續 `SCStream` 引擎，適合高頻即時捲動（啟用期間會顯示系統標準螢幕錄製指示器）。
 - **120Hz 主題淡入淡出**：切換淺色 / 深色模式時，選單列色彩流暢銜接不閃爍。
 - **多顯示器支援**：遵循「顯示器有個別的空間」設定，不會誤畫在沒有選單列的副螢幕上。
-- **純原生、可稽核**：零第三方相依套件，僅 6 個純 Swift 檔案（AppKit / CoreGraphics / ScreenCaptureKit）；零網路連線、零統計 SDK、Release 建置零 `/tmp` 寫入。
+- **純原生、可稽核**：零第三方相依套件，僅 7 個純 Swift 檔案（AppKit / CoreGraphics / ScreenCaptureKit / CryptoKit）；零背景網路請求（僅於您手動點擊「檢查更新」時連線 GitHub）、零統計 SDK、Release 建置零 `/tmp` 寫入。
 - **5 種語言在地化**：內建英文（預設）、繁體中文、簡體中文、韓文、日文（`en` / `zh-Hant` / `zh-Hans` / `ko` / `ja`）。
 
 ---
@@ -80,9 +80,9 @@ brew install --cask --no-quarantine melisma-app/tap/melisma
 ### 方式二：GitHub Releases（DMG）
 
 > [!IMPORTANT]
-> **為何免費 DMG 會出現 Gatekeeper 警告**：Apple 公證（Notarization）需要每年 $99 的付費開發者帳號，因此免費 GPL-3.0 版本採 ad-hoc 簽章釋出。全部 6 個 Swift 原始檔零相依、零連網，可隨時檢視程式碼，或透過 `./build.sh` 一鍵於本機編譯。
+> **為何免費 DMG 會出現 Gatekeeper 警告**：Apple 公證（Notarization）需要每年 $99 的付費開發者帳號，因此免費 GPL-3.0 版本採 ad-hoc 簽章釋出。全部 7 個 Swift 原始檔零相依、零背景連網，可隨時檢視程式碼，或透過 `./build.sh` 一鍵於本機編譯。
 
-1. 前往 [Releases](https://github.com/melisma-app/Melisma/releases) 下載 `Melisma-1.0.0-arm64.dmg`。
+1. 前往 [Releases](https://github.com/melisma-app/Melisma/releases) 下載 `Melisma-1.1.0-arm64.dmg`。
 2. 將 **Melisma.app** 拖進 `/Applications`。
 3. 首次開啟前先清除一次隔離屬性（在 Apple Silicon 上，ad-hoc 簽章的下載 App 可能會誤顯示*「已損毀」*且不出現「強制打開」按鈕）：
    ```bash
@@ -119,7 +119,7 @@ NOTARY_PROFILE="MelismaNotary" \
 
 ## 隱私權說明
 
-- **100% 裝置端處理**：不發起任何網路請求，不含任何分析或當機回報 SDK。
+- **裝置端處理 &amp; 零背景連網**：所有取色運算皆於本機完成，不含任何分析或當機回報 SDK；零背景網路請求，僅於您手動點擊**檢查更新**時連線 GitHub 並執行嚴格的 SHA-256 驗證。
 - **極低記憶體取樣**：僅於記憶體內讀取縮小後的頂部 `6pt` 色帶與 `64×40` 低解析度畫布計算色彩，算完即棄，絕不寫入磁碟。
 - **自動排除系統 HUD**：透過 `SCContentFilter` 排除控制中心、通知中心、Spotlight 與音量/亮度提示，避免系統覆蓋層干擾取色。
 
@@ -130,6 +130,7 @@ NOTARY_PROFILE="MelismaNotary" \
 - [`docs/sdk-and-architecture.md`](docs/sdk-and-architecture.md) — 核心圖層架構與 ScreenCaptureKit 設計
 - [`docs/liquid-glass-internals.md`](docs/liquid-glass-internals.md) — macOS Tahoe Liquid Glass 行為與 SDR 鎖定筆記
 - [`docs/release-pipeline.md`](docs/release-pipeline.md) — OSS 與公證發佈流程
+- [`docs/performance-optimization.md`](docs/performance-optimization.md) — 自適應輪詢、彈出視窗渲染防護與閒置 CPU 最佳化
 
 ---
 

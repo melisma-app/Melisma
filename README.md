@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://melisma-app.github.io/Melisma/">Website &amp; Interactive Preview</a> ·
-  <a href="https://github.com/melisma-app/Melisma/releases/latest">Download v1.0.0</a> ·
+  <a href="https://github.com/melisma-app/Melisma/releases/latest">Download v1.1.0</a> ·
   <a href="#installation">Homebrew</a> ·
   <a href="#privacy">Privacy</a>
 </p>
@@ -54,7 +54,7 @@ Melisma samples the top edge of your active window in its native display color s
   - **60fps Stream**: Optional continuous `SCStream` engine for ultra-smooth live scrolling (displays macOS's standard screen-recording indicator while active).
 - **120Hz Theme Crossfade**: Smoothly transitions menu bar colors when switching between Light and Dark Mode.
 - **Multi-Display Aware**: Respects `Displays have separate Spaces` and never paints over barless secondary monitors.
-- **Native & Auditable**: Pure Swift + AppKit/CoreGraphics/ScreenCaptureKit, zero third-party dependencies, zero network calls, zero telemetry, zero `/tmp` writes in release builds.
+- **Native & Auditable**: Pure Swift (7 source files, AppKit/CoreGraphics/ScreenCaptureKit/CryptoKit), zero third-party dependencies, zero background network requests (connects to GitHub only when you manually click Check for Updates), zero telemetry, zero `/tmp` writes in release builds.
 - **Localized**: English (default), Korean, Japanese, Simplified Chinese, and Traditional Chinese (`en` / `ko` / `ja` / `zh-Hans` / `zh-Hant`).
 
 ---
@@ -80,9 +80,9 @@ brew install --cask --no-quarantine melisma-app/tap/melisma
 ### Option 2: GitHub Releases (DMG)
 
 > [!IMPORTANT]
-> **Why Gatekeeper warns on the free DMG**: Apple notarization requires a paid $99/yr Apple Developer Program account, so the free GPL-3.0 build is ad-hoc signed. All 6 Swift source files are auditable with zero dependencies and zero network calls—or you can compile locally in one command (`./build.sh`).
+> **Why Gatekeeper warns on the free DMG**: Apple notarization requires a paid $99/yr Apple Developer Program account, so the free GPL-3.0 build is ad-hoc signed. All 7 Swift source files are auditable with zero dependencies and zero background network requests—or you can compile locally in one command (`./build.sh`).
 
-1. Download `Melisma-1.0.0-arm64.dmg` from [Releases](https://github.com/melisma-app/Melisma/releases).
+1. Download `Melisma-1.1.0-arm64.dmg` from [Releases](https://github.com/melisma-app/Melisma/releases).
 2. Drag **Melisma.app** into `/Applications`.
 3. Clear the quarantine attribute once before opening (on Apple Silicon, ad-hoc signed downloads can show a false *"damaged"* prompt without an *Open Anyway* button):
    ```bash
@@ -119,7 +119,7 @@ NOTARY_PROFILE="MelismaNotary" \
 
 ## Privacy
 
-- **100% On-Device**: Melisma makes zero network requests and contains zero analytics or crash-reporting SDKs.
+- **On-Device & Zero Background Network**: All color sampling runs strictly on-device with zero telemetry or crash-reporting SDKs, and zero background network requests—Melisma connects to GitHub (`api.github.com` / `github.com`) only when you manually click **Check for Updates**, with strict SHA-256 verification before installing.
 - **Minimal Capture Footprint**: Reads only a downsampled `6pt` top-edge strip and a low-res `64×40` canvas snapshot in memory to compute the color profile. Nothing is ever written to disk.
 - **System HUD Exclusion**: Excludes macOS Control Center, Notification Center, Spotlight, and OSD overlays via `SCContentFilter` so system HUDs never taint menu bar colors.
 
@@ -130,6 +130,7 @@ NOTARY_PROFILE="MelismaNotary" \
 - [`docs/sdk-and-architecture.md`](docs/sdk-and-architecture.md) — Core layer architecture and ScreenCaptureKit design
 - [`docs/liquid-glass-internals.md`](docs/liquid-glass-internals.md) — macOS Tahoe Liquid Glass behavior & SDR locking notes
 - [`docs/release-pipeline.md`](docs/release-pipeline.md) — OSS and notarized distribution pipeline
+- [`docs/performance-optimization.md`](docs/performance-optimization.md) — Adaptive polling, popover render guarding, and idle CPU optimization
 
 ---
 

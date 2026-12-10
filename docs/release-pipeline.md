@@ -23,7 +23,7 @@
 1. **Gate `/tmp` debug writes under `#if DEBUG`**:
    - `Sources/ColorSampler.swift` (`/tmp/melisma_excluded.txt`)
    - `Sources/main.swift` (`/tmp/melisma_state.txt`)
-   - Release builds write **zero** files to `/tmp` and make **zero** network calls (auditable privacy guarantee).
+   - Release builds write **zero** files to `/tmp` and make **zero** background network requests (connects to GitHub only when you manually click **Check for Updates**).
 2. **Multi-display "Displays have separate Spaces = OFF" guard**:
    - In `ScreenGeometry.allScreens()` (`Sources/BackingOverlay.swift`), check `NSScreen.screensHaveSeparateSpaces`; if `false` and `screen != primary`, set `menuBarHeight = 0` and skip top menu bar overlay on that secondary screen so it never paints over the top 24pt of a barless monitor.
 3. **Purple recording indicator disclosure**:
@@ -84,7 +84,7 @@ Resources/
    </dict>
    </plist>
    ```
-   *(No extra hardened-runtime exceptions needed: Melisma uses zero JIT, zero unsigned dylibs, zero network sockets.)*
+   *(No extra hardened-runtime exceptions needed: Melisma uses zero JIT, zero unsigned dylibs, zero background network sockets.)*
 4. `scripts/release.sh notarize` executes:
    - `codesign --force --deep --options runtime --timestamp --entitlements Entitlements.plist --sign "$DEVELOPER_ID" "$APP_DIR"`
    - `codesign --verify --deep --strict "$APP_DIR"`
@@ -95,7 +95,7 @@ Resources/
    - `spctl -a -t open --context context:primary-signature -vvv "$DMG_PATH"`
 
 ### Auto-Update Strategy
-- **Phase 1 (OSS v1.0)**: Zero third-party dependencies — optional manual "Check for Updates" menu link to GitHub Releases (preserves zero-network privacy claim).
+- **Phase 1 (OSS v1.1+)**: Zero third-party dependencies — manual user-triggered in-app **Check for Updates & Relaunch** (`Sources/UpdateChecker.swift`) querying GitHub Releases API over HTTPS with strict host allowlisting, `CryptoKit` SHA-256 DMG verification against `.dmg.sha256`, `codesign --verify --deep --strict`, and atomic `.app` swap (plus DMG fallback for read-only/translocated bundles), preserving zero background network activity.
 - **Phase 2 (Notarized Hybrid)**: Bundle **Sparkle 2** (`Sparkle.framework` embedded in `Contents/Frameworks/` + `@rpath` + `SUFeedURL` pointing to `appcast.xml` hosted on GitHub Releases + EdDSA signing key).
 
 ### Commercial Hybrid Checkout (When Organic Pull Crosses Milestone)
@@ -117,11 +117,15 @@ Melisma/
     ControlPopover.swift
     LiveColorStream.swift
     Localization.swift
+    UpdateChecker.swift
     main.swift
   Resources/
     AppIcon.icns
     en.lproj/{InfoPlist,Localizable}.strings
     ko.lproj/{InfoPlist,Localizable}.strings
+    ja.lproj/{InfoPlist,Localizable}.strings
+    zh-Hans.lproj/{InfoPlist,Localizable}.strings
+    zh-Hant.lproj/{InfoPlist,Localizable}.strings
   scripts/
     build-icon.sh
     release.sh

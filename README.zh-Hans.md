@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://melisma-app.github.io/Melisma/">官网与交互预览</a> ·
-  <a href="https://github.com/melisma-app/Melisma/releases/latest">下载 v1.0.0</a> ·
+  <a href="https://github.com/melisma-app/Melisma/releases/latest">下载 v1.1.0</a> ·
   <a href="#安装方式">Homebrew</a> ·
   <a href="#隐私说明">隐私说明</a>
 </p>
@@ -54,7 +54,7 @@ Melisma 会在显示器原生色域下采样当前活动窗口的顶部边缘，
   - **60fps 串流**：可选的连续 `SCStream` 引擎，适合高频滚动场景（开启期间会显示系统标准录屏指示器）。
 - **120Hz 主题淡入淡出**：切换浅色 / 深色外观时，菜单栏色彩平滑过渡无闪烁。
 - **多显示器适配**：遵循“显示器具有单独的空间”设置，不会误涂无菜单栏的副屏。
-- **纯原生、可审计**：零第三方依赖，仅 6 个纯 Swift 文件（AppKit / CoreGraphics / ScreenCaptureKit）；零网络请求、零统计 SDK、Release 构建零 `/tmp` 写入。
+- **纯原生、可审计**：零第三方依赖，仅 7 个纯 Swift 文件（AppKit / CoreGraphics / ScreenCaptureKit / CryptoKit）；零后台网络请求（仅在您手动点击“检查更新”时连接 GitHub）、零统计 SDK、Release 构建零 `/tmp` 写入。
 - **多语言界面**：内置英语（默认）、简体中文、繁体中文、韩语、日语（`en` / `zh-Hans` / `zh-Hant` / `ko` / `ja`）。
 
 ---
@@ -80,9 +80,9 @@ brew install --cask --no-quarantine melisma-app/tap/melisma
 ### 方式二：GitHub Releases（DMG）
 
 > [!IMPORTANT]
-> **为什么免费 DMG 会触发 Gatekeeper 提示**：Apple 公证（Notarization）需要每年 $99 的付费开发者账号，因此免费 GPL-3.0 版本采用 ad-hoc 签名发布。全部 6 个 Swift 源文件零依赖、零联网，可随时源码审计或直接 `./build.sh` 本地编译。
+> **为什么免费 DMG 会触发 Gatekeeper 提示**：Apple 公证（Notarization）需要每年 $99 的付费开发者账号，因此免费 GPL-3.0 版本采用 ad-hoc 签名发布。全部 7 个 Swift 源文件零依赖、零后台联网，可随时源码审计或直接 `./build.sh` 本地编译。
 
-1. 前往 [Releases](https://github.com/melisma-app/Melisma/releases) 下载 `Melisma-1.0.0-arm64.dmg`。
+1. 前往 [Releases](https://github.com/melisma-app/Melisma/releases) 下载 `Melisma-1.1.0-arm64.dmg`。
 2. 将 **Melisma.app** 拖入 `/Applications`。
 3. 首次打开前清除一次隔离属性（在 Apple Silicon 上，ad-hoc 签名的下载应用可能会误报*“已损坏”*且不显示“仍要打开”按钮）：
    ```bash
@@ -119,7 +119,7 @@ NOTARY_PROFILE="MelismaNotary" \
 
 ## 隐私说明
 
-- **100% 本地运行**：不发起任何网络请求，不包含任何埋点、统计或崩溃上报 SDK。
+- **本地运行 &amp; 零后台联网**：所有取色计算均在本地完成，不含任何埋点、统计或崩溃上报 SDK；零后台网络请求，仅在您手动点击**检查更新**时连接 GitHub 并执行严格的 SHA-256 校验。
 - **极小内存占用**：仅在内存中读取降采样后的顶部 `6pt` 色带与 `64×40` 低分辨率画布用于计算色彩，用完即弃，不写入磁盘。
 - **自动排除系统 HUD**：通过 `SCContentFilter` 排除控制中心、通知中心、聚焦搜索与音量/亮度浮层，避免系统弹窗干扰取色。
 
@@ -130,6 +130,7 @@ NOTARY_PROFILE="MelismaNotary" \
 - [`docs/sdk-and-architecture.md`](docs/sdk-and-architecture.md) — 核心层级架构与 ScreenCaptureKit 设计
 - [`docs/liquid-glass-internals.md`](docs/liquid-glass-internals.md) — macOS Tahoe 液态玻璃行为与 SDR 锁定说明
 - [`docs/release-pipeline.md`](docs/release-pipeline.md) — OSS 与公证分发流程
+- [`docs/performance-optimization.md`](docs/performance-optimization.md) — 自适应轮询、弹窗渲染防护与空闲 CPU 优化
 
 ---
 

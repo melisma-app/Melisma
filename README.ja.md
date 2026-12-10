@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://melisma-app.github.io/Melisma/">Webサイト &amp; インタラクティブプレビュー</a> ·
-  <a href="https://github.com/melisma-app/Melisma/releases/latest">v1.0.0 をダウンロード</a> ·
+  <a href="https://github.com/melisma-app/Melisma/releases/latest">v1.1.0 をダウンロード</a> ·
   <a href="#インストール">Homebrew</a> ·
   <a href="#プライバシー">プライバシー</a>
 </p>
@@ -54,7 +54,7 @@ Melisma は、アクティブウィンドウ上端の色をディスプレイ本
   - **60fps ストリーム**: 連続スクロール向けの `SCStream` オプションエンジンです（有効時は macOS 標準の画面収録インジケータが表示されます）。
 - **120Hz テーマクロスフェード**: ライト / ダークモード切替時もメニューバーの色が滑らかに移行します。
 - **マルチディスプレイ対応**: 「ディスプレイごとに個別の操作スペース」を尊重し、メニューバーのないサブディスプレイには描画しません。
-- **純粋ネイティブ &amp; 監査可能**: 外部ライブラリなしの Swift ファイル6本（AppKit / CoreGraphics / ScreenCaptureKit）のみで構成。通信ゼロ、計測 SDK ゼロ、リリースビルドでの `/tmp` 書き込みゼロです。
+- **純粋ネイティブ &amp; 監査可能**: 外部ライブラリなしの Swift ファイル7本（AppKit / CoreGraphics / ScreenCaptureKit / CryptoKit）のみで構成。バックグラウンド通信ゼロ（手動で「アップデートを確認」をクリックした時のみ GitHub に接続）、計測 SDK ゼロ、リリースビルドでの `/tmp` 書き込みゼロです。
 - **5言語ローカライズ**: 英語（既定）、日本語、韓国語、簡体字中国語、繁体字中国語（`en` / `ja` / `ko` / `zh-Hans` / `zh-Hant`）。
 
 ---
@@ -80,9 +80,9 @@ brew install --cask --no-quarantine melisma-app/tap/melisma
 ### 方法 2: GitHub Releases（DMG）
 
 > [!IMPORTANT]
-> **無料 DMG で Gatekeeper 警告が出る理由**: Apple の公証（Notarization）には年額 $99 の有料 Developer アカウントが必要なため、無料の GPL-3.0 ビルドはアドホック署名で配布しています。通信なし・外部依存なしの Swift ソース6ファイルをそのまま確認でき、`./build.sh` でローカルビルドも可能です。
+> **無料 DMG で Gatekeeper 警告が出る理由**: Apple の公証（Notarization）には年額 $99 の有料 Developer アカウントが必要なため、無料の GPL-3.0 ビルドはアドホック署名で配布しています。バックグラウンド通信なし・外部依存なしの Swift ソース7ファイルをそのまま確認でき、`./build.sh` でローカルビルドも可能です。
 
-1. [Releases](https://github.com/melisma-app/Melisma/releases) から `Melisma-1.0.0-arm64.dmg` をダウンロードします。
+1. [Releases](https://github.com/melisma-app/Melisma/releases) から `Melisma-1.1.0-arm64.dmg` をダウンロードします。
 2. **Melisma.app** を `/Applications` にドラッグします。
 3. 初回起動前に検疫属性を一度だけ解除します（Apple Silicon ではアドホック署名アプリに「このまま開く」ボタンが出ず、*"壊れています"* と表示される場合があります）。
    ```bash
@@ -119,7 +119,7 @@ NOTARY_PROFILE="MelismaNotary" \
 
 ## プライバシー
 
-- **完全オンデバイス**: ネットワーク通信を一切行わず、アナリティクスやクラッシュ計測 SDK も含みません。
+- **オンデバイス &amp; バックグラウンド通信ゼロ**: 色のサンプリングはすべて端末内で完結し、アナリティクスやクラッシュ計測 SDK は含みません。バックグラウンドのネットワーク通信は一切なく、ユーザーが手動で **アップデートを確認** をクリックした時のみ GitHub に接続し、SHA-256 を検証した上で更新します。
 - **最小限のメモリ取得**: 色の計算に使うのは縮小された上端 `6pt` ストリップと低解像度 `64×40` キャンバスのみで、すべてメモリ上で処理して即座に破棄します。ディスクには一切保存しません。
 - **システム HUD の自動除外**: `SCContentFilter` によりコントロールセンター・通知センター・Spotlight・音量/輝度 OSD を除外するため、システム表示で色が濁りません。
 
@@ -130,6 +130,7 @@ NOTARY_PROFILE="MelismaNotary" \
 - [`docs/sdk-and-architecture.md`](docs/sdk-and-architecture.md) — コアレイヤー構造と ScreenCaptureKit 設計
 - [`docs/liquid-glass-internals.md`](docs/liquid-glass-internals.md) — macOS Tahoe の Liquid Glass 挙動と SDR 固定に関するメモ
 - [`docs/release-pipeline.md`](docs/release-pipeline.md) — OSS 配布および公証リリース手順
+- [`docs/performance-optimization.md`](docs/performance-optimization.md) — 適応型ポーリング・ポップオーバー再描画ガードと待機時 CPU 最適化
 
 ---
 
