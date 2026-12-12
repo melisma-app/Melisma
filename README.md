@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://melisma-app.github.io/Melisma/">Website &amp; Interactive Preview</a> ·
-  <a href="https://github.com/melisma-app/Melisma/releases/latest">Download v1.2.0</a> ·
+  <a href="https://github.com/melisma-app/Melisma/releases/latest">Download v1.2.1</a> ·
   <a href="#installation">Homebrew</a> ·
   <a href="#privacy">Privacy</a>
 </p>
@@ -83,7 +83,7 @@ brew install --cask --no-quarantine melisma-app/tap/melisma
 > [!IMPORTANT]
 > **Why Gatekeeper warns on the free DMG**: Apple notarization requires a paid $99/yr Apple Developer Program account, so the free GPL-3.0 build is ad-hoc signed. All 7 Swift source files are auditable with zero dependencies and zero background network requests—or you can compile locally in one command (`./build.sh`).
 
-1. Download `Melisma-1.2.0-arm64.dmg` from [Releases](https://github.com/melisma-app/Melisma/releases).
+1. Download `Melisma-1.2.1-arm64.dmg` from [Releases](https://github.com/melisma-app/Melisma/releases).
 2. Drag **Melisma.app** into `/Applications`.
 3. Clear the quarantine attribute once before opening (on Apple Silicon, ad-hoc signed downloads can show a false *"damaged"* prompt without an *Open Anyway* button):
    ```bash

@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://melisma-app.github.io/Melisma/">웹사이트 &amp; 인터랙티브 프리뷰</a> ·
-  <a href="https://github.com/melisma-app/Melisma/releases/latest">v1.2.0 다운로드</a> ·
+  <a href="https://github.com/melisma-app/Melisma/releases/latest">v1.2.1 다운로드</a> ·
   <a href="#설치">Homebrew</a> ·
   <a href="#개인정보-보호">개인정보 보호</a>
 </p>
@@ -83,7 +83,7 @@ brew install --cask --no-quarantine melisma-app/tap/melisma
 > [!IMPORTANT]
 > **무료 DMG에서 Gatekeeper 경고가 뜨는 이유**: Apple 공증(Notarization)은 연 $99 유료 개발자 계정이 필요해 무료 GPL-3.0 빌드는 ad-hoc 서명으로 배포합니다. 백그라운드 네트워크 호출과 외부 의존성이 없는 Swift 소스 7개 전체를 직접 확인할 수 있고 `./build.sh` 한 줄로 로컬 빌드도 가능합니다.
 
-1. [Releases](https://github.com/melisma-app/Melisma/releases)에서 `Melisma-1.2.0-arm64.dmg`를 내려받습니다.
+1. [Releases](https://github.com/melisma-app/Melisma/releases)에서 `Melisma-1.2.1-arm64.dmg`를 내려받습니다.
 2. **Melisma.app**을 `/Applications` 폴더로 옮깁니다.
 3. 처음 실행하기 전에 격리 속성을 한 번 해제합니다(Apple Silicon에서는 ad-hoc 서명 앱에 *'확인 없이 열기'* 버튼 없이 *"손상됨"* 경고가 뜰 수 있습니다).
    ```bash

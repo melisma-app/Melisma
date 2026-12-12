@@ -35,6 +35,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private enum SampleTriggerReason {
         case poll
         case workspace
+        case windowSettle
         case titleChange
         case clickProbe
         case clickSettle
@@ -89,6 +90,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var pendingScrollInitialWorkItem: DispatchWorkItem?
     private var pendingScrollSettleWorkItem: DispatchWorkItem?
     private var themeCaptureWorkItems: [DispatchWorkItem] = []
+    private var newWindowSettleWorkItems: [CGDirectDisplayID: [DispatchWorkItem]] = [:]
     private var layoutGeneration: UInt64 = 0
     private var latestSnapshots: [CGDirectDisplayID: CachedWindowSnapshot] = [:]
     private var lastSampledLayout: [CGDirectDisplayID: [CGWindowID]] = [:]
@@ -309,6 +311,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             item.cancel()
         }
         themeCaptureWorkItems.removeAll()
+        for items in newWindowSettleWorkItems.values {
+            for item in items { item.cancel() }
+        }
+        newWindowSettleWorkItems.removeAll()
         scrollGestureActive = false
         scrollGestureSawChange = false
         scrollUnchangedInGesture = 0
@@ -608,7 +614,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             // color updates immediately (zero extra SCScreenshotManager calls).
             let refreshCanvasOnSettle: Bool
             switch reason {
-            case .clickSettle:
+            case .clickSettle, .windowSettle:
                 refreshCanvasOnSettle = true
             case .scrollSettle(let sawChange):
                 refreshCanvasOnSettle = sawChange
@@ -805,7 +811,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private var currentAppVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.1"
     }
 
     private func checkForUpdates() {
@@ -1201,6 +1207,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func registerNotifications() {
         let wsCenter = NSWorkspace.shared.notificationCenter
+        wsCenter.addObserver(self, selector: #selector(handleAppLaunch), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
         wsCenter.addObserver(self, selector: #selector(handleWorkspaceChange), name: NSWorkspace.didActivateApplicationNotification, object: nil)
         wsCenter.addObserver(self, selector: #selector(handleWorkspaceTopologyChange), name: NSWorkspace.didHideApplicationNotification, object: nil)
         wsCenter.addObserver(self, selector: #selector(handleWorkspaceTopologyChange), name: NSWorkspace.didUnhideApplicationNotification, object: nil)
@@ -1272,11 +1279,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         resumeProcessingIfActive()
     }
 
+    @objc private func handleAppLaunch() {
+        guard !isSuspended else { return }
+        // Cold-launched apps (e.g. Safari) take ~0.2–2.0s to create and paint their first window;
+        // keep zero-capture window-list polling responsive during launch so window birth is caught immediately.
+        extendFastPoll(for: 3.0)
+    }
+
     @objc private func handleWorkspaceChange() {
         guard !isSuspended else { return }
         layoutGeneration &+= 1
         lastWorkspaceActivateTime = Date()
-        extendFastPoll(for: 2.0)
+        extendFastPoll(for: 3.0)
 
         // Paint cached per-layout appearance immediately (< 5ms). If the target layout is already
         // cached, wait 40ms so AppKit finishes drawing the active titlebar before the single refresh;
@@ -1744,7 +1758,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             win.hasShadow = false
             win.ignoresMouseEvents = true
             win.hidesOnDeactivate = false
-            win.sharingType = .none
+            // Keep default .readOnly sharingType so macOS screenshots & screen-sharing preserve
+            // Melisma's menu-bar fusion (SCContentFilter already excludes Melisma's own PID).
             if let screenCS {
                 win.colorSpace = screenCS
             }
@@ -2142,6 +2157,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             var reason: SampleTriggerReason = .poll
             var forceCanvasAnchor = false
 
+            if changedWindow && windowColorCache[layoutKey] == nil {
+                scheduleNewWindowSettle(displayID: displayID, expectedOrderedIDs: orderedIDs)
+            }
+
             if forceSample {
                 shouldSample = true
                 reason = .workspace
@@ -2203,6 +2222,38 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         reschedulePollTimerIfNeeded(now: now)
     }
 
+    private func scheduleNewWindowSettle(
+        displayID: CGDirectDisplayID,
+        expectedOrderedIDs: [CGWindowID]
+    ) {
+        if let existing = newWindowSettleWorkItems.removeValue(forKey: displayID) {
+            for item in existing { item.cancel() }
+        }
+        // Cold-launched apps (e.g. Safari Start Page / restored tabs) often show an empty skeleton
+        // on their first frame and finish painting background contours 200–750ms later without changing
+        // window bounds or title. Run two bounded settle captures only for brand-new uncached windows.
+        var items: [DispatchWorkItem] = []
+        for delay in [0.25, 0.75] {
+            let item = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          !self.isSuspended,
+                          self.syncEngine == .scrollBurst,
+                          self.fillMode == .ambient,
+                          let snap = self.latestSnapshots[displayID]?.snapshot,
+                          snap.topWindows.map(\.windowID) == expectedOrderedIDs
+                    else {
+                        return
+                    }
+                    self.performTargetedSample(reason: .windowSettle, onlyCursorDisplay: false)
+                }
+            }
+            items.append(item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+        newWindowSettleWorkItems[displayID] = items
+    }
+
     private func launchUnifiedSample(
         displayID: CGDirectDisplayID,
         entry: DisplayOverlay,
@@ -2241,9 +2292,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let capturedGeneration = layoutGeneration
 
         let resetCanvasAnchor: Bool
-        if case .titleChange = reason {
+        switch reason {
+        case .titleChange, .windowSettle:
             resetCanvasAnchor = true
-        } else {
+        default:
             resetCanvasAnchor = isWindowSwitch
         }
 
@@ -2403,11 +2455,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // Update bounded adaptive state per trigger reason (zero runaway bursts).
         switch reason {
         case .titleChange:
+            // New tab/document may have scrollable dynamic banners even if initial top edge matches.
+            layoutStaticScrollStreak[frontWindowID] = 0
+            lastStaticScrollProbeTime.removeValue(forKey: frontWindowID)
             if perceptuallyChanged {
                 titleUnchangedStreak[frontWindowID] = 0
                 titleTriggerCooldownUntil[frontWindowID] = now.addingTimeInterval(0.4)
-                layoutStaticScrollStreak[frontWindowID] = 0
-                lastStaticScrollProbeTime.removeValue(forKey: frontWindowID)
             } else {
                 let streak = min(4, (titleUnchangedStreak[frontWindowID] ?? 0) + 1)
                 titleUnchangedStreak[frontWindowID] = streak
@@ -2452,7 +2505,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 lastStaticScrollProbeTime[frontWindowID] = now
             }
 
-        case .poll, .workspace, .clickSettle:
+        case .poll, .workspace, .clickSettle, .windowSettle:
             break
         }
 
@@ -2484,7 +2537,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 crossfade = min(0.30, max(0.22, smoothDuration * 0.76))
             case .scrollSettle:
                 crossfade = min(0.28, max(0.20, smoothDuration * 0.72))
-            case .clickProbe, .clickSettle, .titleChange:
+            case .clickProbe, .clickSettle, .titleChange, .windowSettle:
                 crossfade = min(0.26, max(0.20, smoothDuration * 0.68))
             default:
                 crossfade = min(0.30, max(0.20, smoothDuration * 0.75))
@@ -2569,9 +2622,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         ))
         let barOpacity = dynamicBarOpacity + (1.0 - dynamicBarOpacity) * solidS
         let rawOpacity = dynamicRawOpacity + (1.0 - dynamicRawOpacity) * solidS
-        // Smoothly attenuate the two-layer Liquid Glass veil toward 0.0 as solidStrength -> 1.0
-        // so transitions between solid chrome and colorful scrolling banners melt seamlessly.
-        let scrimVeilOpacity: CGFloat = 1.0 - solidS
+        // Corner and bar stops already converge smoothly to solidBarVec as solidStrength -> 1.0,
+        // so keep full legibility veil strength (1.0) across intermediate 0 < solidS < 1 states.
+        let scrimVeilOpacity: CGFloat = 1.0
         let isContrastConflict = (glyphPolarity == .lightText)
             ? (sampled.averageLuminance > lightLuminanceThreshold)
             : (sampled.averageLuminance < 0.45)

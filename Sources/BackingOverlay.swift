@@ -399,7 +399,7 @@ final class MelismaBackingView: NSView {
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.isOpaque = false
         metalLayer.framebufferOnly = true
-        metalLayer.maximumDrawableCount = 2
+        metalLayer.maximumDrawableCount = 3
         metalLayer.displaySyncEnabled = false
         metalLayer.wantsExtendedDynamicRangeContent = false
         metalLayer.colorspace = activeColorSpace
@@ -479,9 +479,12 @@ final class MelismaBackingView: NSView {
             let resolvedCS = (colorSpace.name != nil ? colorSpace : nil)
                 ?? CGColorSpace(name: CGColorSpace.displayP3)
                 ?? colorSpace
-            activeColorSpace = resolvedCS
-            metalLayer.colorspace = resolvedCS
+            if activeColorSpace != resolvedCS || metalLayer.colorspace != resolvedCS {
+                activeColorSpace = resolvedCS
+                metalLayer.colorspace = resolvedCS
+            }
         }
+        _ = syncMetalLayerDrawableSize()
 
         let resolvedFadeDuration = fadeDuration ?? (visible ? 0.20 : 0.10)
         fadeSpringOmega = Float(4.6 / max(0.06, resolvedFadeDuration))
@@ -633,7 +636,13 @@ final class MelismaBackingView: NSView {
     }
 
     private func startMetalDisplayLinkIfNeeded() {
-        guard metalDisplayLink == nil else { return }
+        if let existing = metalDisplayLink {
+            if existing.isPaused {
+                lastDisplayLinkTimestamp = 0
+                existing.isPaused = false
+            }
+            return
+        }
         let link = CAMetalDisplayLink(metalLayer: metalLayer)
         let proxy = MetalDisplayLinkProxy(owner: self)
         metalDisplayLinkProxy = proxy
@@ -796,7 +805,11 @@ final class MelismaBackingView: NSView {
         render(into: update.drawable)
 
         if converged {
-            stopMetalDisplayLink()
+            metalDisplayLink?.isPaused = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.needsSpringAnimation() else { return }
+                self.stopMetalDisplayLink()
+            }
         }
     }
 
@@ -807,7 +820,8 @@ final class MelismaBackingView: NSView {
     }
 
     private func render(into drawable: CAMetalDrawable) {
-        guard let ctx = MetalOverlayContext.shared,
+        guard drawable.texture.width > 0, drawable.texture.height > 0,
+              let ctx = MetalOverlayContext.shared,
               let commandBuffer = ctx.commandQueue.makeCommandBuffer()
         else {
             return

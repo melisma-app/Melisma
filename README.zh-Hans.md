@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://melisma-app.github.io/Melisma/">官网与交互预览</a> ·
-  <a href="https://github.com/melisma-app/Melisma/releases/latest">下载 v1.2.0</a> ·
+  <a href="https://github.com/melisma-app/Melisma/releases/latest">下载 v1.2.1</a> ·
   <a href="#安装方式">Homebrew</a> ·
   <a href="#隐私说明">隐私说明</a>
 </p>
@@ -83,7 +83,7 @@ brew install --cask --no-quarantine melisma-app/tap/melisma
 > [!IMPORTANT]
 > **为什么免费 DMG 会触发 Gatekeeper 提示**：Apple 公证（Notarization）需要每年 $99 的付费开发者账号，因此免费 GPL-3.0 版本采用 ad-hoc 签名发布。全部 7 个 Swift 源文件零依赖、零后台联网，可随时源码审计或直接 `./build.sh` 本地编译。
 
-1. 前往 [Releases](https://github.com/melisma-app/Melisma/releases) 下载 `Melisma-1.2.0-arm64.dmg`。
+1. 前往 [Releases](https://github.com/melisma-app/Melisma/releases) 下载 `Melisma-1.2.1-arm64.dmg`。
 2. 将 **Melisma.app** 拖入 `/Applications`。
 3. 首次打开前清除一次隔离属性（在 Apple Silicon 上，ad-hoc 签名的下载应用可能会误报*“已损坏”*且不显示“仍要打开”按钮）：
    ```bash

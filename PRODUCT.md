@@ -31,7 +31,7 @@ Unlike static black-bar hiders or flat single-color menu-bar tinters, Melisma co
 
 ## Capabilities and Constraints
 
-- Confirmed v1.2.0 capabilities:
+- Confirmed v1.2.1 capabilities:
   - 64-stop two-stage Gaussian horizontal contour + continuous Uniform Solid Top-Bar Lock (zero wallpaper bleed on solid dark/light chrome)
   - Single-pass Display P3 SDR `CAMetalLayer` + runtime-compiled MSL fragment shader + critically-damped 2nd-order OKLab spring + 1-LSB triangular dithering (`CAMetalDisplayLink` 60Hz / 30Hz LPM, auto-pauses to 0% when converged)
   - Chroma-preserving Contrast Guard (adapts to Light/Dark menu-bar glyph polarity)
@@ -45,7 +45,7 @@ Unlike static black-bar hiders or flat single-color menu-bar tinters, Melisma co
 - Hard constraints for promotional visuals and web surfaces:
   - Strict privacy masking: personal portraits/avatars and Safari personal information (tabs, bookmarks, URLs, account icons) in screenshots and video must remain masked/redacted.
   - Do NOT push to GitHub during this task (local repo only).
-  - Do NOT invent commercial claims, testimonials, download counts, benchmarks, or Apple notarization status (free OSS v1.2.0 build is ad-hoc signed; Gatekeeper `xattr` / `--no-quarantine` note is factual).
+  - Do NOT invent commercial claims, testimonials, download counts, benchmarks, or Apple notarization status (free OSS v1.2.1 build is ad-hoc signed; Gatekeeper `xattr` / `--no-quarantine` note is factual).
 
 ## Brand Commitments
 
@@ -56,7 +56,7 @@ Unlike static black-bar hiders or flat single-color menu-bar tinters, Melisma co
 ## Evidence on Hand
 
 - Source code & documentation in repository (`Sources/`, `README.md`, `docs/sdk-and-architecture.md`, `docs/liquid-glass-internals.md`, `docs/release-pipeline.md`, `docs/performance-optimization.md`).
-- Release artifact: `dist/Melisma-1.2.0-arm64.dmg` (`1.7 MB`).
+- Release artifact: `dist/Melisma-1.2.1-arm64.dmg` (`1.7 MB`).
 - Programmatic Light/Dark v8 app icon generator: `scripts/build-icon.sh`.
 - Raw MacBook Pro 14" Retina (`3024x1986`) screenshots and screen recording on Desktop (`2026-12-04 16:18–16:42`), pending privacy masking and frame extraction.
 - Absences (must not fabricate): no third-party press quotes, user testimonials, star/download counts, or Apple notarization badge.

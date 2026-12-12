@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://melisma-app.github.io/Melisma/">Webサイト &amp; インタラクティブプレビュー</a> ·
-  <a href="https://github.com/melisma-app/Melisma/releases/latest">v1.2.0 をダウンロード</a> ·
+  <a href="https://github.com/melisma-app/Melisma/releases/latest">v1.2.1 をダウンロード</a> ·
   <a href="#インストール">Homebrew</a> ·
   <a href="#プライバシー">プライバシー</a>
 </p>
@@ -83,7 +83,7 @@ brew install --cask --no-quarantine melisma-app/tap/melisma
 > [!IMPORTANT]
 > **無料 DMG で Gatekeeper 警告が出る理由**: Apple の公証（Notarization）には年額 $99 の有料 Developer アカウントが必要なため、無料の GPL-3.0 ビルドはアドホック署名で配布しています。バックグラウンド通信なし・外部依存なしの Swift ソース7ファイルをそのまま確認でき、`./build.sh` でローカルビルドも可能です。
 
-1. [Releases](https://github.com/melisma-app/Melisma/releases) から `Melisma-1.2.0-arm64.dmg` をダウンロードします。
+1. [Releases](https://github.com/melisma-app/Melisma/releases) から `Melisma-1.2.1-arm64.dmg` をダウンロードします。
 2. **Melisma.app** を `/Applications` にドラッグします。
 3. 初回起動前に検疫属性を一度だけ解除します（Apple Silicon ではアドホック署名アプリに「このまま開く」ボタンが出ず、*"壊れています"* と表示される場合があります）。
    ```bash

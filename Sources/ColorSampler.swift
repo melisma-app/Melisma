@@ -319,12 +319,50 @@ enum WindowInspector {
     ) -> (windows: [TopWindowCandidate], segments: [VisibleWindowSegment]) {
         guard !candidates.isEmpty, screenWidth > 0 else { return ([], []) }
 
+        // Collapse untitled same-PID child pane windows (e.g. Cra/Arc floating sidebar overlays
+        // sitting slightly inset at y = menuBar + 5pt on top of their own wider main window)
+        // when no other app's window lies between them in Z-order, so they neither push stripY
+        // downward into page alerts nor artificially split a single window into multiple spans.
+        var effectiveCandidates: [TopWindowCandidate] = []
+        effectiveCandidates.reserveCapacity(candidates.count)
+        for (idx, win) in candidates.enumerated() {
+            let wx0 = max(0, win.cgBounds.minX - screenMinX)
+            let wx1 = min(screenWidth, win.cgBounds.maxX - screenMinX)
+            let wWidth = wx1 - wx0
+            var absorbedByParent = false
+            if win.windowTitle.isEmpty, idx + 1 < candidates.count {
+                for nextIdx in (idx + 1)..<candidates.count {
+                    let other = candidates[nextIdx]
+                    let ox0 = max(0, other.cgBounds.minX - screenMinX)
+                    let ox1 = min(screenWidth, other.cgBounds.maxX - screenMinX)
+                    let overlapsHoriz = (ox1 > wx0 + 2.0) && (ox0 < wx1 - 2.0)
+                    if other.ownerPID != win.ownerPID {
+                        if overlapsHoriz { break }
+                        continue
+                    }
+                    let oWidth = ox1 - ox0
+                    if ox0 <= wx0 + 2.0,
+                       ox1 >= wx1 - 2.0,
+                       oWidth > wWidth + 20.0,
+                       wWidth < oWidth * 0.50,
+                       other.cgBounds.minY <= win.cgBounds.minY + 1.0
+                    {
+                        absorbedByParent = true
+                        break
+                    }
+                }
+            }
+            if !absorbedByParent {
+                effectiveCandidates.append(win)
+            }
+        }
+
         var covered: [ClosedRange<CGFloat>] = []
         var visibleWindows: [TopWindowCandidate] = []
         var visibleSegments: [VisibleWindowSegment] = []
-        visibleWindows.reserveCapacity(candidates.count)
+        visibleWindows.reserveCapacity(effectiveCandidates.count)
 
-        for win in candidates {
+        for win in effectiveCandidates {
             let x0 = max(0, win.cgBounds.minX - screenMinX)
             let x1 = min(screenWidth, win.cgBounds.maxX - screenMinX)
             guard x1 - x0 >= 8.0 else { continue }
@@ -1523,13 +1561,26 @@ actor ColorSampler {
         let edgeLuma = 0.2126 * edge.x + 0.7152 * edge.y + 0.0722 * edge.z
         let anchorLuma = 0.2126 * anchor.x + 0.7152 * anchor.y + 0.0722 * anchor.z
 
+        // Never let a bright page body below bleach a darker top chrome/header/bezel into grey.
+        // Smoothly attenuate anchor influence to 0 when the body below is brighter than the touching edge.
+        let upwardDelta = max(0.0, anchorLuma - edgeLuma)
+        let effectiveS: Double
+        if upwardDelta > 0.08 {
+            let t = min(1.0, (upwardDelta - 0.08) / (0.22 - 0.08))
+            let suppress = t * t * (3.0 - 2.0 * t)
+            effectiveS = s * (1.0 - suppress)
+        } else {
+            effectiveS = s
+        }
+        guard effectiveS > 0.001 else { return edge }
+
         // Smooth luminance anchor (0% -> 0, 40% -> ~48% on dark / 37% on light, 100% -> 95% dark / 92% light).
-        let lumaLock = s * 0.92
+        let lumaLock = effectiveS * 0.92
         let lumaDelta = edgeLuma - anchorLuma
-        // Scale dark-canvas compression smoothly with `s` so 0% -> 1% has zero step jump.
+        // Scale dark-canvas compression smoothly with `effectiveS` so 0% -> 1% has zero step jump.
         let darkFactor = max(0.0, 1.0 - anchorLuma / 0.18)
         let darkGuard = (lumaDelta > 0)
-            ? (1.0 - 0.35 * darkFactor * min(1.0, s * 1.30))
+            ? (1.0 - 0.35 * darkFactor * min(1.0, effectiveS * 1.30))
             : 1.0
         var targetLuma = max(0.0, min(1.0, anchorLuma + lumaDelta * (1.0 - lumaLock) * darkGuard))
 
@@ -1540,14 +1591,14 @@ actor ColorSampler {
         // On pure-black (#000) canvases, allow a smooth adaptive floor for saturated media so the
         // real-time chroma wash remains visible as dark tinted glass (achromatic #000 stays #000).
         if anchorLuma < 0.05 && edgeChromaMag > 0.06 {
-            let floorBlend = min(1.0, s * 2.5)
-            let chromaFloor = min(0.036, anchorLuma + edgeChromaMag * 0.065 * (1.0 - 0.45 * s) * floorBlend)
+            let floorBlend = min(1.0, effectiveS * 2.5)
+            let chromaFloor = min(0.036, anchorLuma + edgeChromaMag * 0.065 * (1.0 - 0.45 * effectiveS) * floorBlend)
             targetLuma = max(targetLuma, chromaFloor)
         }
 
         // Quadratic chroma anchor preserves vibrant Liquid Glass tint across 0..50% (86% live chroma at 40%)
         // before tapering smoothly toward strong canvas lock near 100%.
-        let chromaAnchorWeight = s * s * 0.85
+        let chromaAnchorWeight = effectiveS * effectiveS * 0.85
         let desiredChroma = anchorChroma * chromaAnchorWeight + edgeChroma * (1.0 - chromaAnchorWeight)
 
         var gain = 1.0
@@ -1626,8 +1677,10 @@ actor ColorSampler {
         let stripWidthPt = unionMaxX - unionMinX
         guard !windowFracs.isEmpty, stripWidthPt >= 80 else { return nil }
 
-        let referenceMinY = windowBoundsListCG[0].minY
-        let stripY = max(0, (referenceMinY - screenCGFrame.minY) + 2.0)
+        // Anchor the top-edge strip to the highest touching window edge (unionMinY, clamped >= menuBarHeight)
+        // rather than windowBoundsListCG[0].minY so an inset front child pane never shifts sampling downward.
+        let topEdgeY = max(menuBarHeight, unionMinY)
+        let stripY = max(0, topEdgeY + 2.0)
         let stripHeightPt: CGFloat = 6.0
         guard stripY + stripHeightPt <= screenCGFrame.height else { return nil }
 
@@ -1640,15 +1693,17 @@ actor ColorSampler {
         let winEndFrac = max(winStartFrac, min(1, unionMaxX / screenCGFrame.width))
 
         // Fast path: lightweight top-strip-only capture when neither wallpaper nor canvas refresh is needed.
-        // SCScreenshotManager always preserves sourceRect aspect ratio (top-left aligned),
-        // so pick width up to 512px and match height cleanly to avoid empty padding rows.
+        // Match the unified path's ~0.50 px/pt aspect ratio and clamp to renderedW × renderedH so
+        // SCScreenshotManager never introduces a black letterbox row (zero brightness jump vs unified).
         if !wantWallpaper && !wantCanvas {
-            let fastW = max(64, Int(min(ceil(stripWidthPt), 512)))
-            let fastH = max(2, min(8, Int(ceil(stripHeightPt * Double(fastW) / Double(stripWidthPt)))))
+            let desiredScale = min(0.50, 768.0 / Double(stripWidthPt))
+            let fastW = max(64, Int(round(Double(stripWidthPt) * desiredScale)))
+            let fastH = max(2, min(8, Int(round(Double(stripHeightPt) * desiredScale))))
             let config = SCStreamConfiguration()
             config.sourceRect = CGRect(x: unionMinX, y: stripY, width: stripWidthPt, height: stripHeightPt)
             config.width = fastW
             config.height = fastH
+            config.scalesToFit = true
             config.showsCursor = false
             config.capturesAudio = false
             config.pixelFormat = kCVPixelFormatType_32BGRA
@@ -1660,11 +1715,14 @@ actor ColorSampler {
                 targetColorSpace: targetColorSpace,
                 activeOverlayPIDs: activeOverlayPIDs
             ) { base, bytesPerRow, w, h, isBGRA, csTag, scratch in
+                let actualScale = min(Double(w) / Double(stripWidthPt), Double(h) / Double(stripHeightPt))
+                let renderedW = max(16, min(w, Int(round(Double(stripWidthPt) * actualScale))))
+                let renderedH = max(2, min(h, Int(floor(Double(stripHeightPt) * actualScale))))
                 let appearance = Self.analyzePixelBuffer(
                     baseAddress: base,
                     bytesPerRow: bytesPerRow,
-                    width: w,
-                    height: h,
+                    width: renderedW,
+                    height: renderedH,
                     isBGRA: isBGRA,
                     stripWidthPt: stripWidthPt,
                     xStartFrac: winStartFrac,
@@ -1706,6 +1764,7 @@ actor ColorSampler {
         config.sourceRect = CGRect(x: capX, y: capMinY, width: capW, height: capH)
         config.width = targetWidth
         config.height = targetHeight
+        config.scalesToFit = true
         config.showsCursor = false
         config.capturesAudio = false
         config.pixelFormat = kCVPixelFormatType_32BGRA
@@ -2271,13 +2330,19 @@ actor ColorSampler {
 
             AnalysisScratch.resizeUninitialized(&scratch.binLumas, to: stopCount, default: 0)
             var inliers = 0
-            let inlierRadius: Float = 0.028 // ~7/255 per channel
+            var curOutlierRun = 0
+            var maxOutlierRun = 0
+            let inlierRadius: Float = 0.018 // ~4.6/255 per channel so dark gradients & sidebars stay intact
             for i in 0..<stopCount {
                 let dr = abs(scratch.binR[i] - medR)
                 let dg = abs(scratch.binG[i] - medG)
                 let db = abs(scratch.binB[i] - medB)
                 if max(dr, max(dg, db)) <= inlierRadius {
                     inliers += 1
+                    curOutlierRun = 0
+                } else {
+                    curOutlierRun += 1
+                    if curOutlierRun > maxOutlierRun { maxOutlierRun = curOutlierRun }
                 }
                 scratch.binLumas[i] = 0.2126 * scratch.binR[i] + 0.7152 * scratch.binG[i] + 0.0722 * scratch.binB[i]
             }
@@ -2287,9 +2352,15 @@ actor ColorSampler {
             let spread = p95 - p05
             let inlierRatio = Double(inliers) / Double(stopCount)
 
-            let inlierW = smoothstep(0.72, 0.85, inlierRatio)
-            let spreadW = 1.0 - smoothstep(0.045, 0.085, spread)
-            solidStrength = inlierW * spreadW
+            // Reject solid lock whenever a contiguous region (>= 4 stops = 6.25% width, e.g. app sidebar)
+            // diverges from the median so left-right spatial continuity is never flattened.
+            if maxOutlierRun >= 4 {
+                solidStrength = 0.0
+            } else {
+                let inlierW = smoothstep(0.88, 0.96, inlierRatio)
+                let spreadW = 1.0 - smoothstep(0.024, 0.050, spread)
+                solidStrength = inlierW * spreadW
+            }
 
             if solidStrength > 0.001 {
                 let rawLuma: Float = 0.2126 * medR + 0.7152 * medG + 0.0722 * medB

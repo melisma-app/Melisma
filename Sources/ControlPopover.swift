@@ -46,7 +46,7 @@ enum BurstBackoff {
     static let scrollMidBackoffInterval: TimeInterval = 0.55
     static let scrollSlowBackoffInterval: TimeInterval = 1.40
     /// Minimum spacing between safety scroll probes on windows proven to have static solid titlebars.
-    static let staticScrollCooldown: TimeInterval = 2.50
+    static let staticScrollCooldown: TimeInterval = 1.20
     /// Brief delay after scroll begins so the first probe reads actual scrolled pixels (not delta=0 touch).
     static let scrollInitialProbeDelay: TimeInterval = 0.030
     /// Clean settle debounce delays after scroll or click input.
@@ -62,7 +62,7 @@ enum BurstBackoff {
 
     static func scrollInterval(unchangedInGesture: Int, staticStreak: Int, lowPowerMode: Bool) -> TimeInterval {
         if staticStreak >= 2 {
-            return lowPowerMode ? 3.50 : staticScrollCooldown
+            return lowPowerMode ? 2.00 : staticScrollCooldown
         }
         let base = lowPowerMode ? scrollReactiveIntervalLowPower : scrollReactiveIntervalNormal
         switch unchangedInGesture {
@@ -611,7 +611,7 @@ struct ControlPopoverView: View {
     }
 
     private var appVersionLabel: String {
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.1"
         return "v\(ver)"
     }
 
