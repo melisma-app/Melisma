@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import ServiceManagement
 import SwiftUI
+import os
 
 @MainActor
 final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
@@ -24,26 +25,27 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private struct TopLayoutKey: Hashable {
-        let sortedWindowIDs: [CGWindowID]
+        let visibleSegments: [VisibleWindowSegment]
 
-        init(windows: [TopWindowCandidate]) {
-            self.sortedWindowIDs = windows.map(\.windowID).sorted()
-        }
-
-        init(windowIDs: [CGWindowID]) {
-            self.sortedWindowIDs = windowIDs.sorted()
+        init(snapshot: DisplayWindowSnapshot) {
+            self.visibleSegments = snapshot.topVisibleSegments
         }
     }
 
-    private struct BurstTarget {
-        let layoutKey: TopLayoutKey
-        let orderedWindowIDs: [CGWindowID]
-        let ownerName: String
-        let boundsList: [CGRect]
-        let activeOverlayPIDs: Set<pid_t>
-        let spans: [ClosedRange<CGFloat>]
-        let bottomSpans: [ClosedRange<CGFloat>]
-        let isFrozen: Bool
+    private enum SampleTriggerReason {
+        case poll
+        case workspace
+        case titleChange
+        case clickProbe
+        case clickSettle
+        case scrollMid
+        case scrollSettle(sawChangeInGesture: Bool)
+    }
+
+    private struct CachedWindowSnapshot {
+        let snapshot: DisplayWindowSnapshot
+        let capturedAt: Date
+        let generation: UInt64
     }
 
     private let sampler = ColorSampler()
@@ -71,24 +73,39 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var pollTimer: Timer?
     private var currentPollInterval: TimeInterval = 0
     private var fastPollUntil: Date = .distantPast
-    private var burstTimer: Timer?
+    private var lastUserActivityTime: Date = Date()
+    private var isMouseDragging: Bool = false
+    private var mouseDownAt: Date = .distantPast
     private var globalEventMonitor: Any?
+    private let scrollEventThrottleLock = OSAllocatedUnfairLock(initialState: TimeInterval(0))
     private var appearanceObservation: NSKeyValueObservation?
-    private var burstUntil: Date = .distantPast
-    private var lastBurstRefreshTime: Date = .distantPast
-    private var burstTargets: [CGDirectDisplayID: BurstTarget] = [:]
-    private var lastBurstBarSig: [CGDirectDisplayID: [UInt32]] = [:]
-    private var lastBurstCornerSig: [CGDirectDisplayID: [UInt32]] = [:]
-    private var unchangedBurstCount: [CGDirectDisplayID: Int] = [:]
-    private var lastBurstCaptureAttempt: [CGDirectDisplayID: Date] = [:]
     private var knobPreviewUntil: Date = .distantPast
     private var themeTransitionUntil: Date = .distantPast
     private var lastKnobResampleTime: Date = .distantPast
     private var pendingResampleWorkItem: DispatchWorkItem?
-    private var pendingThemePolarityWorkItem: DispatchWorkItem?
+    private var pendingWorkspaceRefreshWorkItem: DispatchWorkItem?
+    private var pendingClickProbeWorkItem: DispatchWorkItem?
+    private var pendingClickSettleWorkItem: DispatchWorkItem?
+    private var pendingScrollInitialWorkItem: DispatchWorkItem?
+    private var pendingScrollSettleWorkItem: DispatchWorkItem?
+    private var themeCaptureWorkItems: [DispatchWorkItem] = []
+    private var layoutGeneration: UInt64 = 0
+    private var latestSnapshots: [CGDirectDisplayID: CachedWindowSnapshot] = [:]
     private var lastSampledLayout: [CGDirectDisplayID: [CGWindowID]] = [:]
     private var lastSampledBounds: [CGDirectDisplayID: [CGRect]] = [:]
+    private var lastSampledTitles: [CGDirectDisplayID: [String]] = [:]
+    private var titleTriggerCooldownUntil: [CGWindowID: Date] = [:]
+    private var titleUnchangedStreak: [CGWindowID: Int] = [:]
+    private var lastBoundsCaptureTime: [CGDirectDisplayID: Date] = [:]
     private var lastSampleTime: [CGDirectDisplayID: Date] = [:]
+    private var lastWorkspaceActivateTime: Date = .distantPast
+    private var scrollGestureActive: Bool = false
+    private var scrollGestureSawChange: Bool = false
+    private var scrollUnchangedInGesture: Int = 0
+    private var lastScrollCaptureTime: Date = .distantPast
+    private var lastStaticScrollProbeTime: [CGWindowID: Date] = [:]
+    private var lastStaticClickProbeTime: [CGWindowID: Date] = [:]
+    private var layoutStaticScrollStreak: [CGWindowID: Int] = [:]
     private var lastPermCheckTime: Date = .distantPast
     private var cachedAppearances: [CGDirectDisplayID: SampledAppearance] = [:]
     private var displayedAppearance: [CGDirectDisplayID: SampledAppearance] = [:]
@@ -104,9 +121,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var inFlightDisplays: Set<CGDirectDisplayID> = []
     private var displayPolarities: [CGDirectDisplayID: MenuBarGlyphPolarity] = [:]
     private var displayWallpaperLuminance: [CGDirectDisplayID: Double] = [:]
-    private var sampledWallpaperDisplays: Set<CGDirectDisplayID> = []
-    private var inFlightPolarityDisplays: Set<CGDirectDisplayID> = []
-    private var lastWallpaperSampleTime: Date = .distantPast
+    private var wallpaperNeedsSample: Set<CGDirectDisplayID> = []
+    private var lastDesktopImageURLs: [CGDirectDisplayID: URL] = [:]
+    private var inFlightWallpaperDisplays: Set<CGDirectDisplayID> = []
     private var lastHasPermission: Bool = false
     private var isScreenSleeping: Bool = false
     private var isScreenLocked: Bool = false
@@ -114,11 +131,32 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     #if DEBUG
     private var lastLoggedState: String = ""
     #endif
+    private static let defaultColorSpace: CGColorSpace =
+        CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+    private static let cachedOledBlack: CGColor = CGColor(gray: 0, alpha: 1)
+    private static let cachedClearColor: CGColor = CGColor(gray: 0, alpha: 0)
+    private static let pureBlackAppearance = SampledAppearance.solid(
+        rgb: SIMD3<Float>(0, 0, 0),
+        luminance: 0,
+        hex: "#000000"
+    )
+    private static let permissionFallbackAppearance = SampledAppearance.solid(
+        rgb: SIMD3<Float>(0.08, 0.08, 0.09),
+        luminance: 0.08,
+        hex: "#141417"
+    )
+    private static let darkTintAppearance = SampledAppearance.solid(
+        rgb: SIMD3<Float>(0.078, 0.078, 0.086),
+        luminance: 0.08,
+        hex: "#141416"
+    )
+
     private var activeSummary: String = L("status.idle")
-    private var activeSwatchColor: CGColor = CGColor(gray: 0.08, alpha: 1.0)
-    private var activeSwatchColorKey: UInt32 = ColorSampler.quantizedColorKey(CGColor(gray: 0.08, alpha: 1.0))
+    private var activeSwatchRGB: SIMD3<Float> = SIMD3<Float>(0.08, 0.08, 0.08)
+    private var activeSwatchColorSpace: CGColorSpace = AppController.defaultColorSpace
+    private var activeSwatchColorKey: UInt32 = ColorSampler.quantizedRGBKey(SIMD3<Float>(0.08, 0.08, 0.08))
     private var activeSwatchIsTransparent: Bool = false
-    private var publishedSwatchColorKey: UInt32 = ColorSampler.quantizedColorKey(CGColor(gray: 0.08, alpha: 1.0))
+    private var publishedSwatchColorKey: UInt32 = ColorSampler.quantizedRGBKey(SIMD3<Float>(0.08, 0.08, 0.08))
 
     private var isSuspended: Bool {
         isScreenSleeping || isScreenLocked || isSessionInactive
@@ -192,15 +230,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func desiredPollInterval(now: Date) -> TimeInterval {
-        let isActive = now < fastPollUntil || now < burstUntil || now < knobPreviewUntil || now < themeTransitionUntil
-        if isActive {
-            return 0.10
+        if isMouseDragging && now.timeIntervalSince(mouseDownAt) < 10.0 {
+            return 0.06
         }
-        return ProcessInfo.processInfo.isLowPowerModeEnabled ? 0.80 : 0.50
+        if now < fastPollUntil || now < knobPreviewUntil || now < themeTransitionUntil {
+            return 0.08
+        }
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        if now.timeIntervalSince(lastUserActivityTime) < 30.0 {
+            return lowPower ? 0.45 : 0.22
+        }
+        return lowPower ? 1.40 : 0.75
     }
 
     private func extendFastPoll(for duration: TimeInterval = 2.5, reschedule: Bool = true) {
         let now = Date()
+        lastUserActivityTime = now
         let nextUntil = now.addingTimeInterval(duration)
         if nextUntil > fastPollUntil {
             fastPollUntil = nextUntil
@@ -227,7 +272,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             return
         }
         let target = desiredPollInterval(now: now)
-        if pollTimer != nil && abs(currentPollInterval - target) < 0.005 {
+        if pollTimer != nil && abs(currentPollInterval - target) < 0.01 {
             return
         }
         pollTimer?.invalidate()
@@ -237,28 +282,51 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self?.refreshAllDisplays(forceSample: false)
             }
         }
-        timer.tolerance = (target <= 0.12) ? 0.015 : min(0.15, target * 0.2)
+        if target <= 0.10 {
+            timer.tolerance = 0.012
+        } else if target <= 0.50 {
+            timer.tolerance = 0.04
+        } else {
+            timer.tolerance = 0.15
+        }
         pollTimer = timer
+    }
+
+    private func cancelAllPendingSamples() {
+        pendingResampleWorkItem?.cancel()
+        pendingResampleWorkItem = nil
+        pendingWorkspaceRefreshWorkItem?.cancel()
+        pendingWorkspaceRefreshWorkItem = nil
+        pendingClickProbeWorkItem?.cancel()
+        pendingClickProbeWorkItem = nil
+        pendingClickSettleWorkItem?.cancel()
+        pendingClickSettleWorkItem = nil
+        pendingScrollInitialWorkItem?.cancel()
+        pendingScrollInitialWorkItem = nil
+        pendingScrollSettleWorkItem?.cancel()
+        pendingScrollSettleWorkItem = nil
+        for item in themeCaptureWorkItems {
+            item.cancel()
+        }
+        themeCaptureWorkItems.removeAll()
+        scrollGestureActive = false
+        scrollGestureSawChange = false
+        scrollUnchangedInGesture = 0
+        isMouseDragging = false
     }
 
     private func suspendProcessing() {
         stopPollTimer()
-        stopBurstTimer()
-        burstTargets.removeAll()
-        burstUntil = .distantPast
+        cancelAllPendingSamples()
         fastPollUntil = .distantPast
-        pendingResampleWorkItem?.cancel()
-        pendingResampleWorkItem = nil
-        pendingThemePolarityWorkItem?.cancel()
-        pendingThemePolarityWorkItem = nil
+        latestSnapshots.removeAll()
         stopAllLiveStreams()
     }
 
     private func resumeProcessingIfActive() {
         guard !isSuspended else { return }
-        extendFastPoll(for: 2.5, reschedule: false)
+        extendFastPoll(for: 1.8, reschedule: false)
         startPollTimerIfNeeded()
-        unchangedBurstCount.removeAll()
         refreshDisplayPolarities(forceSecondary: true)
         syncLiveStreams()
         refreshAllDisplays(forceSample: true)
@@ -279,226 +347,291 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func registerPassiveScrollMonitor() {
         globalEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown, .leftMouseUp]) { [weak self] event in
+            guard let self else { return }
             let eventType = event.type
-            Task { @MainActor in
+            if eventType == .scrollWheel {
+                let phase = event.phase
+                let momentumPhase = event.momentumPhase
+                let hasMovement = abs(event.scrollingDeltaY) >= 0.5 || abs(event.scrollingDeltaX) >= 0.5
+                let isEndBoundary = phase == .ended || phase == .cancelled
+                    || momentumPhase == .ended || momentumPhase == .cancelled
+                // Ignore zero-delta trackpad touch `.began` events so we never burn a capture on
+                // un-scrolled pixels and accidentally trigger premature backoff.
+                guard hasMovement || isEndBoundary else { return }
+
+                if !isEndBoundary {
+                    let uptime = ProcessInfo.processInfo.systemUptime
+                    let allow = self.scrollEventThrottleLock.withLock { last -> Bool in
+                        if uptime - last < 0.025 {
+                            return false
+                        }
+                        last = uptime
+                        return true
+                    }
+                    guard allow else { return }
+                }
+                Task { @MainActor [weak self] in
+                    self?.handleScrollEvent(hasMovement: hasMovement)
+                }
+                return
+            }
+
+            Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.extendFastPoll(for: 2.5)
-                if eventType == .scrollWheel || eventType == .leftMouseUp {
-                    self.handleScrollOrClickBurst()
+                if eventType == .leftMouseDown {
+                    self.isMouseDragging = true
+                    self.mouseDownAt = Date()
+                    self.extendFastPoll(for: 2.0)
+                } else if eventType == .leftMouseUp {
+                    self.handleClickEvent()
                 }
             }
         }
     }
 
-    private func stopBurstTimer() {
-        burstTimer?.invalidate()
-        burstTimer = nil
-    }
-
-    private func startTransitionBurst(duration: TimeInterval, triggerImmediate: Bool) {
-        guard !isSuspended, syncEngine == .scrollBurst, fillMode == .ambient, lastHasPermission else { return }
-        let now = Date()
-        let nextUntil = now.addingTimeInterval(duration)
-        if nextUntil > burstUntil {
-            burstUntil = nextUntil
-        }
-
-        if triggerImmediate {
-            unchangedBurstCount.removeAll()
-            lastBurstCaptureAttempt.removeAll()
-        }
-
-        if burstTimer == nil {
-            unchangedBurstCount.removeAll()
-            let timer = Timer(timeInterval: 0.033, repeats: true) { [weak self] _ in
-                Task { @MainActor in
-                    self?.handleBurstTimerTick()
-                }
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            burstTimer = timer
-        }
-
-        if triggerImmediate && now.timeIntervalSince(lastBurstRefreshTime) >= 0.030 {
-            lastBurstRefreshTime = now
-            triggerBurstSampleTick()
-        }
-    }
-
-    private func handleScrollOrClickBurst() {
-        guard !isSuspended, syncEngine == .scrollBurst, fillMode == .ambient, lastHasPermission else { return }
-        let mouseLoc = NSEvent.mouseLocation
-        let cursorInAnyMenuBar = overlays.values.contains { entry in
+    private func isCursorInAnyMenuBar(_ mouseLoc: NSPoint) -> Bool {
+        overlays.values.contains { entry in
             guard entry.geom.menuBarHeight > 0 else { return false }
             let frame = entry.geom.screen.frame
             return mouseLoc.y >= frame.maxY - entry.geom.menuBarHeight - 4 &&
                 mouseLoc.x >= frame.minX &&
                 mouseLoc.x <= frame.maxX
         }
-        guard !cursorInAnyMenuBar else { return }
-        startTransitionBurst(duration: 0.95, triggerImmediate: true)
     }
 
-    private func handleBurstTimerTick() {
+    private func cursorDisplayID(for mouseLoc: NSPoint) -> CGDirectDisplayID? {
+        for (displayID, entry) in overlays where entry.geom.screen.frame.contains(mouseLoc) {
+            return displayID
+        }
+        return overlays.keys.first
+    }
+
+    private func handleClickEvent() {
         let now = Date()
-        guard !isSuspended, now < burstUntil, syncEngine == .scrollBurst, fillMode == .ambient, lastHasPermission else {
-            stopBurstTimer()
-            if !isSuspended, syncEngine == .scrollBurst, fillMode == .ambient, lastHasPermission {
-                settlePendingBurstAppearances()
-            }
+        let dragDuration = isMouseDragging ? now.timeIntervalSince(mouseDownAt) : 0
+        isMouseDragging = false
+        extendFastPoll(for: 1.5)
+
+        guard !isSuspended, syncEngine == .scrollBurst, fillMode == .ambient, lastHasPermission else { return }
+        let mouseLoc = NSEvent.mouseLocation
+        guard !isCursorInAnyMenuBar(mouseLoc) else { return }
+
+        // Skip redundant click probe when clicking a window just triggered app activation
+        // (unless the user performed a drag/resize lasting >= 0.25s).
+        if dragDuration < 0.25 && now.timeIntervalSince(lastWorkspaceActivateTime) < 0.28 {
             return
         }
-        if now.timeIntervalSince(lastBurstRefreshTime) >= 0.028 {
-            lastBurstRefreshTime = now
-            triggerBurstSampleTick()
-        }
-    }
 
-    /// Snaps any EMA-blended display to its latest sampled target when a burst ends so it never
-    /// lingers mid-transition until the next 1.2s idle poll.
-    private func settlePendingBurstAppearances() {
-        for (displayID, entry) in overlays {
-            guard entry.topView != nil,
-                  let target = cachedAppearances[displayID],
-                  let displayed = displayedAppearance[displayID],
-                  (displayed.barSignature != target.barSignature || displayed.cornerSignature != target.cornerSignature),
-                  let ctx = lastRenderContext[displayID]
-            else {
-                continue
+        // On proven static-solid chrome apps, throttle rapid repeated unchanged clicks (tab clicks
+        // still trigger instantly via kCGWindowName title change).
+        if let activeDisplayID = cursorDisplayID(for: mouseLoc),
+           let frontWinID = latestSnapshots[activeDisplayID]?.snapshot.topWindows.first?.windowID,
+           (layoutStaticScrollStreak[frontWinID] ?? 0) >= 2,
+           cachedAppearances[activeDisplayID]?.isUniformSolid == true,
+           now.timeIntervalSince(lastStaticClickProbeTime[frontWinID] ?? .distantPast) < BurstBackoff.staticClickCooldown
+        {
+            return
+        }
+
+        pendingClickProbeWorkItem?.cancel()
+        pendingClickSettleWorkItem?.cancel()
+        pendingClickSettleWorkItem = nil
+
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.pendingClickProbeWorkItem = nil
+                self.performTargetedSample(reason: .clickProbe, onlyCursorDisplay: true)
             }
-            displayedAppearance[displayID] = target
-            lastRenderContext[displayID] = DisplayRenderContext(
-                appearance: target,
-                ownerName: ctx.ownerName,
-                glyphPolarity: ctx.glyphPolarity,
-                overlap: ctx.overlap,
-                spans: ctx.spans,
-                bottomSpans: ctx.bottomSpans,
-                targetCS: ctx.targetCS
-            )
-            var summary = activeSummary
-            var swatch: CGColor?
-            var isTransparent = false
-            applySampledAppearance(
-                target,
-                ownerName: ctx.ownerName,
-                glyphPolarity: ctx.glyphPolarity,
-                entry: entry,
-                overlap: ctx.overlap,
-                spans: ctx.spans,
-                bottomSpans: ctx.bottomSpans,
-                targetCS: ctx.targetCS,
-                colorCrossfadeDuration: max(0.18, tuning.transitionDuration * 0.75),
-                summary: &summary,
-                swatchColor: &swatch,
-                isTransparentSwatch: &isTransparent
-            )
         }
+        pendingClickProbeWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + BurstBackoff.clickProbeDelay, execute: work)
     }
 
-    private func triggerBurstSampleTick() {
+    private func handleScrollEvent(hasMovement: Bool) {
+        guard !isSuspended, syncEngine == .scrollBurst, fillMode == .ambient, lastHasPermission else { return }
+        let mouseLoc = NSEvent.mouseLocation
+        guard !isCursorInAnyMenuBar(mouseLoc) else { return }
+        guard let activeDisplayID = cursorDisplayID(for: mouseLoc) else { return }
+
+        let now = Date()
+        guard let frontWindowID = latestSnapshots[activeDisplayID]?.snapshot.topWindows.first?.windowID else { return }
+        let staticStreak = layoutStaticScrollStreak[frontWindowID] ?? 0
+
+        // Proven static-titlebar windows (e.g. solid chrome IDE/browser/Terminal): skip mid-scroll
+        // churn completely and run at most one quiet safety probe every 2.5s (3.5s LPM).
+        if staticStreak >= 2 {
+            guard hasMovement else { return }
+            let cooldown = BurstBackoff.scrollInterval(
+                unchangedInGesture: 0,
+                staticStreak: staticStreak,
+                lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled
+            )
+            let lastStatic = lastStaticScrollProbeTime[frontWindowID] ?? .distantPast
+            guard now.timeIntervalSince(lastStatic) >= cooldown else { return }
+            lastStaticScrollProbeTime[frontWindowID] = now
+            lastScrollCaptureTime = now
+            performTargetedSample(reason: .scrollSettle(sawChangeInGesture: false), onlyCursorDisplay: true)
+            return
+        }
+
+        // Dynamic / unverified window: debounce scroll-end settle so momentum collapses to one check.
+        pendingScrollSettleWorkItem?.cancel()
+        let settleWork = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleScrollGestureSettled(displayID: activeDisplayID, frontWindowID: frontWindowID)
+            }
+        }
+        pendingScrollSettleWorkItem = settleWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + BurstBackoff.scrollSettleDelay, execute: settleWork)
+
+        guard hasMovement else { return }
+
+        if !scrollGestureActive {
+            scrollGestureActive = true
+            scrollGestureSawChange = false
+            scrollUnchangedInGesture = 0
+
+            // Wait 35ms after the very first scroll movement so the app renders 1-2 scrolled frames
+            // before our first probe fires (maximizing first-hit accuracy with zero wasted capture).
+            pendingScrollInitialWorkItem?.cancel()
+            let initial = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.scrollGestureActive else { return }
+                    self.pendingScrollInitialWorkItem = nil
+                    self.lastScrollCaptureTime = Date()
+                    self.performTargetedSample(reason: .scrollMid, onlyCursorDisplay: true)
+                }
+            }
+            pendingScrollInitialWorkItem = initial
+            DispatchQueue.main.asyncAfter(deadline: .now() + BurstBackoff.scrollInitialProbeDelay, execute: initial)
+            return
+        }
+
+        guard pendingScrollInitialWorkItem == nil else { return }
+        let interval = BurstBackoff.scrollInterval(
+            unchangedInGesture: scrollUnchangedInGesture,
+            staticStreak: staticStreak,
+            lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled
+        )
+        guard now.timeIntervalSince(lastScrollCaptureTime) >= interval else { return }
+
+        lastScrollCaptureTime = now
+        performTargetedSample(reason: .scrollMid, onlyCursorDisplay: true)
+    }
+
+    private func handleScrollGestureSettled(displayID: CGDirectDisplayID, frontWindowID: CGWindowID) {
+        pendingScrollSettleWorkItem = nil
+        pendingScrollInitialWorkItem?.cancel()
+        pendingScrollInitialWorkItem = nil
+        let sawChange = scrollGestureSawChange
+        let unchangedCount = scrollUnchangedInGesture
+        scrollGestureActive = false
+        scrollGestureSawChange = false
+        scrollUnchangedInGesture = 0
+
         guard !isSuspended, syncEngine == .scrollBurst, fillMode == .ambient, lastHasPermission else { return }
         let now = Date()
-        let lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+
+        // If a mid-scroll probe already confirmed zero color change right before stopping, skip redundant capture.
+        if !sawChange && unchangedCount > 0 && now.timeIntervalSince(lastScrollCaptureTime) < 0.25 {
+            layoutStaticScrollStreak[frontWindowID] = min(4, (layoutStaticScrollStreak[frontWindowID] ?? 0) + 1)
+            lastStaticScrollProbeTime[frontWindowID] = now
+            return
+        }
+
+        lastScrollCaptureTime = now
+        performTargetedSample(reason: .scrollSettle(sawChangeInGesture: sawChange), onlyCursorDisplay: true)
+    }
+
+    private func performTargetedSample(reason: SampleTriggerReason, onlyCursorDisplay: Bool) {
+        guard !isSuspended, syncEngine == .scrollBurst, fillMode == .ambient, lastHasPermission else { return }
         let mouseLoc = NSEvent.mouseLocation
+        let targetDisplayID: CGDirectDisplayID? = onlyCursorDisplay ? cursorDisplayID(for: mouseLoc) : nil
+        let now = Date()
 
         for (displayID, entry) in overlays {
-            guard entry.topView != nil, entry.geom.menuBarHeight > 0, let target = burstTargets[displayID] else { continue }
+            if let targetDisplayID, displayID != targetDisplayID { continue }
+            guard entry.topView != nil, entry.geom.menuBarHeight > 0 else { continue }
+            guard !inFlightDisplays.contains(displayID) else { continue }
+
             let geom = entry.geom
             let cursorInMenuBar =
                 mouseLoc.y >= geom.screen.frame.maxY - geom.menuBarHeight - 4 &&
                 mouseLoc.x >= geom.screen.frame.minX &&
                 mouseLoc.x <= geom.screen.frame.maxX
-            let isFrozen = target.isFrozen || cursorInMenuBar
-            guard !isFrozen, !inFlightDisplays.contains(displayID) else { continue }
+            guard !cursorInMenuBar else { continue }
 
-            let requiredInterval = BurstBackoff.requiredInterval(
-                unchangedCount: unchangedBurstCount[displayID] ?? 0,
-                lowPowerMode: lowPowerMode
-            )
-            guard now.timeIntervalSince(lastBurstCaptureAttempt[displayID] ?? .distantPast) >= requiredInterval else { continue }
+            let snapshot: DisplayWindowSnapshot
+            if let cached = latestSnapshots[displayID],
+               cached.generation == layoutGeneration,
+               now.timeIntervalSince(cached.capturedAt) < 0.50
+            {
+                snapshot = cached.snapshot
+            } else {
+                snapshot = WindowInspector.snapshot(on: geom)
+                latestSnapshots[displayID] = CachedWindowSnapshot(
+                    snapshot: snapshot,
+                    capturedAt: now,
+                    generation: layoutGeneration
+                )
+            }
 
-            lastBurstCaptureAttempt[displayID] = now
-            inFlightDisplays.insert(displayID)
+            guard !snapshot.missionControlActive,
+                  !snapshot.overlayBlocksCapture,
+                  !snapshot.topWindows.isEmpty
+            else {
+                continue
+            }
+
+            let topWindows = snapshot.topWindows
+            let orderedIDs = topWindows.map(\.windowID)
+            let layoutKey = TopLayoutKey(snapshot: snapshot)
+            let boundsList = topWindows.map(\.cgBounds)
+            let titles = topWindows.map(\.windowTitle)
+            let ownerLabel = combinedOwnerName(for: topWindows)
+            let spans: [ClosedRange<CGFloat>] = topWindows.compactMap { win in
+                let x0 = max(0, win.cgBounds.minX - geom.cgFrame.minX)
+                let x1 = min(geom.cgFrame.width, win.cgBounds.maxX - geom.cgFrame.minX)
+                return (x1 - x0 > 4) ? (x0...x1) : nil
+            }
+            let bottomSpans: [ClosedRange<CGFloat>] = snapshot.bottomWindows.compactMap { win in
+                let x0 = max(0, win.cgBounds.minX - geom.cgFrame.minX)
+                let x1 = min(geom.cgFrame.width, win.cgBounds.maxX - geom.cgFrame.minX)
+                return (x1 - x0 > 4) ? (x0...x1) : nil
+            }
             let targetCS = geom.screen.colorSpace?.cgColorSpace
                 ?? CGColorSpace(name: CGColorSpace.displayP3)
                 ?? CGColorSpaceCreateDeviceRGB()
-            let layoutKey = target.layoutKey
-            let orderedIDs = target.orderedWindowIDs
-            let boundsList = target.boundsList
-            let screenCGFrame = geom.cgFrame
-            let backingScale = geom.screen.backingScaleFactor
-            let activeOverlayPIDs = target.activeOverlayPIDs
-            let capturedPolarity = polarity(for: displayID)
-            let capturedGuard = applyContrastGuard
-            let capturedSpread = tuning.horizontalSpread
-            let capturedCap = tuning.brightnessCap
-            let capturedAnchorStrength = tuning.canvasAnchor
-            let capturedAnchor = (capturedAnchorStrength > 0.001) ? canvasAnchors[displayID] : nil
 
-            scheduleCanvasAnchorRefreshIfNeeded(
-                displayID: displayID,
-                layoutKey: layoutKey,
-                boundsList: boundsList,
-                screenCGFrame: screenCGFrame,
-                targetCS: targetCS,
-                activeOverlayPIDs: activeOverlayPIDs,
-                force: false,
-                isWindowSwitch: false
-            )
-
-            Task {
-                let sampled = await sampler.sampleCompositedTopAppearance(
-                    displayID: displayID,
-                    screenCGFrame: screenCGFrame,
-                    windowBoundsListCG: boundsList,
-                    targetColorSpace: targetCS,
-                    backingScale: backingScale,
-                    activeOverlayPIDs: activeOverlayPIDs,
-                    glyphPolarity: capturedPolarity,
-                    applyContrastGuard: capturedGuard,
-                    horizontalSpread: capturedSpread,
-                    brightnessCap: capturedCap,
-                    canvasAnchor: capturedAnchor,
-                    canvasAnchorStrength: capturedAnchorStrength
-                )
-                await MainActor.run {
-                    self.inFlightDisplays.remove(displayID)
-                    self.lastSampleTime[displayID] = Date()
-
-                    guard !self.isSuspended,
-                          self.syncEngine == .scrollBurst,
-                          self.fillMode == .ambient,
-                          let currentEntry = self.overlays[displayID],
-                          let currentTarget = self.burstTargets[displayID],
-                          currentTarget.layoutKey == layoutKey,
-                          self.polarity(for: displayID) == capturedPolarity,
-                          self.applyContrastGuard == capturedGuard,
-                          self.tuning.horizontalSpread == capturedSpread,
-                          self.tuning.brightnessCap == capturedCap,
-                          self.tuning.canvasAnchor == capturedAnchorStrength,
-                          let sampled
-                    else {
-                        return
-                    }
-
-                    let isWindowSwitch = (self.lastSampledLayout[displayID] != orderedIDs)
-                    self.lastSampledLayout[displayID] = orderedIDs
-                    self.lastSampledBounds[displayID] = boundsList
-                    self.finishOneShotSample(
-                        sampled,
-                        displayID: displayID,
-                        layoutKey: layoutKey,
-                        ownerName: currentTarget.ownerName,
-                        entry: currentEntry,
-                        spans: currentTarget.spans,
-                        bottomSpans: currentTarget.bottomSpans,
-                        capturedPolarity: capturedPolarity,
-                        targetCS: targetCS,
-                        isWindowSwitch: isWindowSwitch
-                    )
-                }
+            // Piggyback fresh canvas anchor on settle captures after a color change so the body/center
+            // color updates immediately (zero extra SCScreenshotManager calls).
+            let refreshCanvasOnSettle: Bool
+            switch reason {
+            case .clickSettle:
+                refreshCanvasOnSettle = true
+            case .scrollSettle(let sawChange):
+                refreshCanvasOnSettle = sawChange
+            default:
+                refreshCanvasOnSettle = false
             }
+
+            launchUnifiedSample(
+                displayID: displayID,
+                entry: entry,
+                layoutKey: layoutKey,
+                orderedIDs: orderedIDs,
+                boundsList: boundsList,
+                titles: titles,
+                ownerLabel: ownerLabel,
+                spans: spans,
+                bottomSpans: bottomSpans,
+                activeOverlayPIDs: snapshot.activeSystemOverlayPIDs,
+                targetCS: targetCS,
+                isWindowSwitch: lastSampledLayout[displayID] != orderedIDs,
+                forceCanvasAnchor: refreshCanvasOnSettle,
+                reason: reason
+            )
         }
     }
 
@@ -607,7 +740,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if popoverModel.liveSubtitle != activeSummary { popoverModel.liveSubtitle = activeSummary }
         if publishedSwatchColorKey != activeSwatchColorKey {
             publishedSwatchColorKey = activeSwatchColorKey
-            popoverModel.liveSwatchColor = activeSwatchColor
+            popoverModel.liveSwatchColor = Self.makeSwatchCGColor(
+                rgb: activeSwatchRGB,
+                colorSpace: activeSwatchColorSpace,
+                isTransparent: activeSwatchIsTransparent
+            )
         }
         if popoverModel.isTransparentSwatch != activeSwatchIsTransparent {
             popoverModel.isTransparentSwatch = activeSwatchIsTransparent
@@ -649,7 +786,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func relaunchApp() {
         stopAllLiveStreams()
-        stopBurstTimer()
+        cancelAllPendingSamples()
         stopPollTimer()
         for (_, entry) in overlays {
             entry.topWindow?.orderOut(nil)
@@ -668,7 +805,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private var currentAppVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
     }
 
     private func checkForUpdates() {
@@ -753,9 +890,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             lastActiveFillMode = mode
         }
         if mode != .ambient {
-            stopBurstTimer()
-            burstTargets.removeAll()
-            burstUntil = .distantPast
+            cancelAllPendingSamples()
         }
         displayedAppearance.removeAll()
         lastRenderContext.removeAll()
@@ -765,7 +900,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if mode == .paused {
             stopPollTimer()
         } else {
-            extendFastPoll(for: 2.5, reschedule: false)
+            extendFastPoll(for: 1.8, reschedule: false)
             startPollTimerIfNeeded()
         }
         refreshAllDisplays(forceSample: forceSample)
@@ -775,9 +910,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard syncEngine != engine else { return }
         syncEngine = engine
         if engine != .scrollBurst {
-            stopBurstTimer()
-            burstTargets.removeAll()
-            burstUntil = .distantPast
+            cancelAllPendingSamples()
         }
         displayedAppearance.removeAll()
         saveSettings()
@@ -822,7 +955,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 return
             }
             var summary = activeSummary
-            var swatch: CGColor?
+            var swatchRGB = ctx.appearance.primaryRGB
             var isTransparent = false
             applySampledAppearance(
                 ctx.appearance,
@@ -835,7 +968,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 targetCS: ctx.targetCS,
                 colorCrossfadeDuration: 0,
                 summary: &summary,
-                swatchColor: &swatch,
+                swatchRGB: &swatchRGB,
                 isTransparentSwatch: &isTransparent
             )
         }
@@ -844,17 +977,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func scheduleThrottledKnobResample() {
         pendingResampleWorkItem?.cancel()
         pendingResampleWorkItem = nil
-        unchangedBurstCount.removeAll()
 
         let now = Date()
+        let minInterval: TimeInterval = 0.18
         let elapsed = now.timeIntervalSince(lastKnobResampleTime)
-        if elapsed >= 0.06 {
+        if elapsed >= minInterval {
             lastKnobResampleTime = now
             refreshAllDisplays(forceSample: true)
             return
         }
 
-        let delay = max(0.01, 0.06 - elapsed)
+        let delay = max(0.02, minInterval - elapsed)
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
@@ -904,15 +1037,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func resetToDefaults() {
-        pendingResampleWorkItem?.cancel()
-        pendingResampleWorkItem = nil
+        cancelAllPendingSamples()
         let defaults = SettingsStore.Snapshot()
         fillMode = defaults.fillMode
         lastActiveFillMode = defaults.fillMode
         syncEngine = defaults.syncEngine
-        stopBurstTimer()
-        burstTargets.removeAll()
-        burstUntil = .distantPast
         contrastPolicy = defaults.contrastPolicy
         fillCornerSeam = defaults.fillCornerSeam
         fillBottomSeam = defaults.fillBottomSeam
@@ -922,7 +1051,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         invalidateColorCaches()
         syncPopoverModelState()
         syncLiveStreams()
-        extendFastPoll(for: 2.5, reschedule: false)
+        extendFastPoll(for: 1.8, reschedule: false)
         startPollTimerIfNeeded()
         refreshAllDisplays(forceSample: true)
     }
@@ -938,9 +1067,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         lastRenderContext.removeAll()
         windowColorCache.removeAll()
         windowColorCacheOrder.removeAll()
-        lastBurstBarSig.removeAll()
-        lastBurstCornerSig.removeAll()
-        unchangedBurstCount.removeAll()
+        layoutStaticScrollStreak.removeAll()
+        titleUnchangedStreak.removeAll()
+        titleTriggerCooldownUntil.removeAll()
     }
 
     private func buttonGlyphPolarity() -> MenuBarGlyphPolarity {
@@ -970,10 +1099,40 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         return buttonGlyphPolarity()
     }
 
-    private func refreshDisplayPolarities(forceSecondary: Bool) {
-        if forceSecondary {
-            sampledWallpaperDisplays.removeAll()
+    @discardableResult
+    private func applyWallpaperSample(
+        _ sample: ColorSampler.WallpaperLuminanceSample,
+        for displayID: CGDirectDisplayID,
+        isPrimary: Bool,
+        allowResample: Bool
+    ) -> Bool {
+        wallpaperNeedsSample.remove(displayID)
+        let nextBgLuma = Double(sample.p85)
+        let prevBgLuma = displayWallpaperLuminance[displayID]
+        let bgLumaChanged = prevBgLuma.map { abs($0 - nextBgLuma) > 0.005 } ?? true
+        displayWallpaperLuminance[displayID] = nextBgLuma
+
+        if !isPrimary {
+            let resolved: MenuBarGlyphPolarity = (sample.mean > 0.58) ? .darkText : .lightText
+            if displayPolarities[displayID] != resolved {
+                displayPolarities[displayID] = resolved
+                if allowResample {
+                    invalidateColorCaches()
+                    refreshAllDisplays(forceSample: true)
+                }
+                return true
+            }
         }
+
+        if bgLumaChanged && fillMode == .ambient && allowResample {
+            reapplyDisplayedTopOpacity()
+        }
+        return false
+    }
+
+    /// Marks displays needing a wallpaper luminance update (piggybacked onto the next unified
+    /// capture when a window is present, eliminating standalone wallpaper captures).
+    private func refreshDisplayPolarities(forceSecondary: Bool) {
         let btnPolarity = buttonGlyphPolarity()
         var primaryChanged = false
 
@@ -981,58 +1140,26 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             guard entry.geom.menuBarHeight > 0 else { continue }
             let isPrimary = isButtonScreen(entry.geom.screen)
             if isPrimary {
+                let hadPrevious = (displayPolarities[displayID] != nil)
                 if displayPolarities[displayID] != btnPolarity {
                     displayPolarities[displayID] = btnPolarity
-                    primaryChanged = true
+                    if hadPrevious {
+                        primaryChanged = true
+                    }
                 }
             } else if displayPolarities[displayID] == nil {
                 displayPolarities[displayID] = .lightText
             }
 
-            guard lastHasPermission,
-                  !sampledWallpaperDisplays.contains(displayID),
-                  !inFlightPolarityDisplays.contains(displayID)
-            else {
-                continue
-            }
-
-            inFlightPolarityDisplays.insert(displayID)
-            lastWallpaperSampleTime = Date()
-            let geom = entry.geom
-            let targetCS = geom.screen.colorSpace?.cgColorSpace
-                ?? CGColorSpace(name: CGColorSpace.displayP3)
-                ?? CGColorSpaceCreateDeviceRGB()
-
-            Task {
-                let sample = await sampler.sampleMenuBarWallpaperLuminance(
-                    displayID: displayID,
-                    screenCGFrame: geom.cgFrame,
-                    menuBarHeight: geom.menuBarHeight,
-                    targetColorSpace: targetCS
-                )
-                await MainActor.run {
-                    self.inFlightPolarityDisplays.remove(displayID)
-                    guard let sample else { return }
-                    self.sampledWallpaperDisplays.insert(displayID)
-                    let nextBgLuma = Double(sample.p85)
-                    let prevBgLuma = self.displayWallpaperLuminance[displayID]
-                    let bgLumaChanged = prevBgLuma.map { abs($0 - nextBgLuma) > 0.005 } ?? true
-                    self.displayWallpaperLuminance[displayID] = nextBgLuma
-
-                    if !isPrimary {
-                        let resolved: MenuBarGlyphPolarity = (sample.mean > 0.58) ? .darkText : .lightText
-                        if self.displayPolarities[displayID] != resolved {
-                            self.displayPolarities[displayID] = resolved
-                            self.invalidateColorCaches()
-                            self.refreshAllDisplays(forceSample: true)
-                            return
-                        }
-                    }
-
-                    if bgLumaChanged && self.fillMode == .ambient {
-                        self.reapplyDisplayedTopOpacity()
-                    }
+            // Cheap zero-IPC check: mark dirty if the user changed desktop wallpaper image.
+            if let currentURL = NSWorkspace.shared.desktopImageURL(for: entry.geom.screen) {
+                if lastDesktopImageURLs[displayID] != currentURL {
+                    lastDesktopImageURLs[displayID] = currentURL
+                    wallpaperNeedsSample.insert(displayID)
                 }
+            }
+            if forceSecondary || displayWallpaperLuminance[displayID] == nil {
+                wallpaperNeedsSample.insert(displayID)
             }
         }
 
@@ -1042,9 +1169,42 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
+    private func sampleWallpaperFallbackIfNeeded(displayID: CGDirectDisplayID, entry: DisplayOverlay) {
+        guard lastHasPermission,
+              wallpaperNeedsSample.contains(displayID),
+              !inFlightWallpaperDisplays.contains(displayID),
+              entry.geom.menuBarHeight > 0
+        else {
+            return
+        }
+        inFlightWallpaperDisplays.insert(displayID)
+        let geom = entry.geom
+        let isPrimary = isButtonScreen(geom.screen)
+        let targetCS = geom.screen.colorSpace?.cgColorSpace
+            ?? CGColorSpace(name: CGColorSpace.displayP3)
+            ?? CGColorSpaceCreateDeviceRGB()
+
+        Task {
+            let sample = await sampler.sampleMenuBarWallpaperLuminance(
+                displayID: displayID,
+                screenCGFrame: geom.cgFrame,
+                menuBarHeight: geom.menuBarHeight,
+                targetColorSpace: targetCS
+            )
+            await MainActor.run {
+                self.inFlightWallpaperDisplays.remove(displayID)
+                guard let sample else { return }
+                self.applyWallpaperSample(sample, for: displayID, isPrimary: isPrimary, allowResample: true)
+            }
+        }
+    }
+
     private func registerNotifications() {
         let wsCenter = NSWorkspace.shared.notificationCenter
         wsCenter.addObserver(self, selector: #selector(handleWorkspaceChange), name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        wsCenter.addObserver(self, selector: #selector(handleWorkspaceTopologyChange), name: NSWorkspace.didHideApplicationNotification, object: nil)
+        wsCenter.addObserver(self, selector: #selector(handleWorkspaceTopologyChange), name: NSWorkspace.didUnhideApplicationNotification, object: nil)
+        wsCenter.addObserver(self, selector: #selector(handleWorkspaceTopologyChange), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         wsCenter.addObserver(self, selector: #selector(handleSpaceChange), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
         wsCenter.addObserver(self, selector: #selector(handleScreensDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
         wsCenter.addObserver(self, selector: #selector(handleScreensDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
@@ -1114,12 +1274,43 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc private func handleWorkspaceChange() {
         guard !isSuspended else { return }
-        extendFastPoll(for: 2.5)
-        unchangedBurstCount.removeAll()
-        if Date().timeIntervalSince(lastWallpaperSampleTime) >= 8.0 {
-            refreshDisplayPolarities(forceSecondary: true)
+        layoutGeneration &+= 1
+        lastWorkspaceActivateTime = Date()
+        extendFastPoll(for: 2.0)
+
+        // Paint cached per-layout appearance immediately (< 5ms). If the target layout is already
+        // cached, wait 40ms so AppKit finishes drawing the active titlebar before the single refresh;
+        // if uncached (first visit), capture immediately at 0ms for instant responsiveness.
+        pendingWorkspaceRefreshWorkItem?.cancel()
+        pendingWorkspaceRefreshWorkItem = nil
+        refreshAllDisplays(forceSample: false, deferCapture: true)
+
+        let allCached = overlays.keys.allSatisfy { displayID in
+            guard let snap = latestSnapshots[displayID]?.snapshot, !snap.topWindows.isEmpty else { return true }
+            return windowColorCache[TopLayoutKey(snapshot: snap)] != nil
         }
-        refreshAllDisplays(forceSample: true)
+
+        if !allCached {
+            refreshAllDisplays(forceSample: true)
+            return
+        }
+
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.pendingWorkspaceRefreshWorkItem = nil
+                self.refreshAllDisplays(forceSample: true)
+            }
+        }
+        pendingWorkspaceRefreshWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.025, execute: work)
+    }
+
+    @objc private func handleWorkspaceTopologyChange() {
+        guard !isSuspended else { return }
+        layoutGeneration &+= 1
+        extendFastPoll(for: 1.5)
+        refreshAllDisplays(forceSample: false)
     }
 
     @objc private func handleWake() {
@@ -1129,19 +1320,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc private func handleSpaceChange() {
         guard !isSuspended else { return }
-        extendFastPoll(for: 2.5)
+        layoutGeneration &+= 1
+        cancelAllPendingSamples()
+        extendFastPoll(for: 1.8)
         invalidateColorCaches()
         canvasAnchors.removeAll()
         lastCanvasSampleTime.removeAll()
         lastSampledLayout.removeAll()
-        unchangedBurstCount.removeAll()
+        lastSampledTitles.removeAll()
         refreshDisplayPolarities(forceSecondary: true)
         refreshAllDisplays(forceSample: true)
     }
 
     @objc private func handleThemeChange() {
-        themeTransitionUntil = Date().addingTimeInterval(1.6)
-        extendFastPoll(for: 2.5)
+        layoutGeneration &+= 1
+        cancelAllPendingSamples()
+        themeTransitionUntil = Date().addingTimeInterval(1.1)
+        extendFastPoll(for: 1.8)
         // Drop stale per-window/cached colors while keeping `displayedAppearance` as the smooth
         // crossfade starting point so the menu bar transitions seamlessly rather than flashing.
         cachedAppearances.removeAll()
@@ -1151,39 +1346,47 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         canvasAnchorCache.removeAll()
         canvasAnchorCacheOrder.removeAll()
         lastCanvasSampleTime.removeAll()
-        lastBurstBarSig.removeAll()
-        lastBurstCornerSig.removeAll()
-        unchangedBurstCount.removeAll()
+        layoutStaticScrollStreak.removeAll()
+        titleUnchangedStreak.removeAll()
+        titleTriggerCooldownUntil.removeAll()
 
         refreshDisplayPolarities(forceSecondary: true)
-        pendingThemePolarityWorkItem?.cancel()
-        let followup = DispatchWorkItem { [weak self] in
-            Task { @MainActor in
-                self?.refreshDisplayPolarities(forceSecondary: true)
+        // Track macOS's ~0.75s Light/Dark crossfade with 3 unified captures (instead of a 30fps burst).
+        let delays: [TimeInterval] = [0.06, 0.42, 0.85]
+        for (idx, delay) in delays.enumerated() {
+            let isFinal = (idx == delays.count - 1)
+            let item = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isSuspended else { return }
+                    if isFinal {
+                        self.refreshDisplayPolarities(forceSecondary: true)
+                    }
+                    self.refreshAllDisplays(forceSample: true)
+                }
             }
+            themeCaptureWorkItems.append(item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
         }
-        pendingThemePolarityWorkItem = followup
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75, execute: followup)
-
-        startTransitionBurst(duration: 1.6, triggerImmediate: false)
-        refreshAllDisplays(forceSample: true)
     }
 
     @objc private func handleScreenChange() {
-        stopBurstTimer()
-        burstTargets.removeAll()
+        layoutGeneration &+= 1
+        cancelAllPendingSamples()
         stopAllLiveStreams()
-        extendFastPoll(for: 2.5)
+        extendFastPoll(for: 1.8)
         Task {
             await sampler.invalidateFilters()
         }
+        latestSnapshots.removeAll()
         displayPolarities.removeAll()
         displayWallpaperLuminance.removeAll()
-        sampledWallpaperDisplays.removeAll()
+        wallpaperNeedsSample.removeAll()
+        lastDesktopImageURLs.removeAll()
         displayedAppearance.removeAll()
         canvasAnchors.removeAll()
         lastCanvasSampleTime.removeAll()
         inFlightCanvasDisplays.removeAll()
+        inFlightWallpaperDisplays.removeAll()
         rebuildOverlays()
         refreshDisplayPolarities(forceSecondary: true)
         syncLiveStreams()
@@ -1227,14 +1430,35 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
+    private static func makeSwatchCGColor(
+        rgb: SIMD3<Float>,
+        colorSpace: CGColorSpace,
+        isTransparent: Bool
+    ) -> CGColor {
+        if isTransparent {
+            return cachedClearColor
+        }
+        return CGColor(
+            colorSpace: colorSpace,
+            components: [
+                CGFloat(max(0, min(1, rgb.x))),
+                CGFloat(max(0, min(1, rgb.y))),
+                CGFloat(max(0, min(1, rgb.z))),
+                1.0
+            ]
+        ) ?? cachedOledBlack
+    }
+
     private func updateLiveReadout(
         summary: String,
-        swatchColor: CGColor,
+        swatchRGB: SIMD3<Float>,
+        colorSpace: CGColorSpace,
         isTransparent: Bool = false
     ) {
-        let colorKey = ColorSampler.quantizedColorKey(swatchColor)
+        let colorKey = isTransparent ? UInt32.max : ColorSampler.quantizedRGBKey(swatchRGB)
         activeSummary = summary
-        activeSwatchColor = swatchColor
+        activeSwatchRGB = swatchRGB
+        activeSwatchColorSpace = colorSpace
         activeSwatchColorKey = colorKey
         activeSwatchIsTransparent = isTransparent
 
@@ -1244,7 +1468,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         if publishedSwatchColorKey != colorKey {
             publishedSwatchColorKey = colorKey
-            popoverModel.liveSwatchColor = swatchColor
+            popoverModel.liveSwatchColor = Self.makeSwatchCGColor(
+                rgb: swatchRGB,
+                colorSpace: colorSpace,
+                isTransparent: isTransparent
+            )
         }
         if popoverModel.isTransparentSwatch != isTransparent {
             popoverModel.isTransparentSwatch = isTransparent
@@ -1299,7 +1527,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             mouseLoc.x <= entry.geom.screen.frame.maxX
         guard !cursorInMenuBar else { return }
 
-        let freshSnap = WindowInspector.snapshot(on: entry.geom)
+        let now = Date()
+        let freshSnap: DisplayWindowSnapshot
+        if let cached = latestSnapshots[displayID],
+           cached.generation == layoutGeneration,
+           now.timeIntervalSince(cached.capturedAt) < 0.75
+        {
+            freshSnap = cached.snapshot
+        } else {
+            freshSnap = WindowInspector.snapshot(on: entry.geom)
+            latestSnapshots[displayID] = CachedWindowSnapshot(
+                snapshot: freshSnap,
+                capturedAt: now,
+                generation: layoutGeneration
+            )
+        }
         guard !freshSnap.missionControlActive,
               !freshSnap.overlayBlocksCapture,
               !freshSnap.topWindows.isEmpty
@@ -1309,12 +1551,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         let topWindows = freshSnap.topWindows
         let orderedIDs = topWindows.map(\.windowID)
-        let layoutKey = TopLayoutKey(windowIDs: orderedIDs)
+        let layoutKey = TopLayoutKey(snapshot: freshSnap)
         let ownerLabel = combinedOwnerName(for: topWindows)
         let isWindowSwitch = lastSampledLayout[displayID] != orderedIDs
         lastSampledLayout[displayID] = orderedIDs
         lastSampledBounds[displayID] = topWindows.map(\.cgBounds)
-        let now = Date()
         lastSampleTime[displayID] = now
 
         cachedAppearances[displayID] = sampled
@@ -1353,7 +1594,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 ? max(0.24, smoothDuration)
                 : (isWindowSwitch ? min(0.24, smoothDuration * 0.85) : smoothDuration))
         var updatedSummary = activeSummary
-        var swatch: CGColor?
+        var swatchRGB = sampled.primaryRGB
         var isTransparent = false
         applySampledAppearance(
             sampled,
@@ -1366,13 +1607,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             targetCS: targetCS,
             colorCrossfadeDuration: crossfade,
             summary: &updatedSummary,
-            swatchColor: &swatch,
+            swatchRGB: &swatchRGB,
             isTransparentSwatch: &isTransparent
         )
         if isButtonScreen(entry.geom.screen) || overlays.count == 1 {
             updateLiveReadout(
                 summary: updatedSummary,
-                swatchColor: swatch ?? sampled.primaryColor,
+                swatchRGB: swatchRGB,
+                colorSpace: targetCS,
                 isTransparent: isTransparent
             )
         }
@@ -1402,7 +1644,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func scheduleCanvasAnchorRefreshIfNeeded(
+    /// On-demand canvas anchor capture used exclusively by `realtimeStream` (`SCStream`) mode
+    /// on window switches, bounds changes, or explicit resets — never on an idle periodic timer.
+    private func scheduleRealtimeCanvasAnchorIfNeeded(
         displayID: CGDirectDisplayID,
         layoutKey: TopLayoutKey,
         boundsList: [CGRect],
@@ -1413,6 +1657,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         isWindowSwitch: Bool
     ) {
         guard !isSuspended,
+              syncEngine == .realtimeStream,
               fillMode == .ambient,
               lastHasPermission,
               tuning.canvasAnchor > 0.001,
@@ -1422,13 +1667,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
 
         let now = Date()
-        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-        let isBurstOrTransition = (now < burstUntil || now < themeTransitionUntil || now < knobPreviewUntil)
-        let minInterval: TimeInterval = isBurstOrTransition
-            ? (lowPower ? 2.0 : 1.0)
-            : (lowPower ? 12.0 : 8.0)
-        let elapsed = now.timeIntervalSince(lastCanvasSampleTime[displayID] ?? .distantPast)
-        guard force || isWindowSwitch || canvasAnchors[displayID] == nil || elapsed >= minInterval else {
+        guard force || isWindowSwitch || canvasAnchors[displayID] == nil else {
             return
         }
 
@@ -1446,41 +1685,33 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             await MainActor.run {
                 self.inFlightCanvasDisplays.remove(displayID)
                 guard !self.isSuspended,
+                      self.syncEngine == .realtimeStream,
                       self.fillMode == .ambient,
                       self.tuning.canvasAnchor > 0.001,
-                      let currentEntry = self.overlays[displayID],
                       let sampledAnchor
                 else {
                     return
                 }
 
-                let freshSnap = WindowInspector.snapshot(on: currentEntry.geom)
-                guard !freshSnap.missionControlActive,
-                      !freshSnap.topWindows.isEmpty,
-                      TopLayoutKey(windows: freshSnap.topWindows) == layoutKey
-                else {
+                if let cached = self.latestSnapshots[displayID],
+                   (cached.snapshot.missionControlActive
+                    || cached.snapshot.topWindows.isEmpty
+                    || TopLayoutKey(snapshot: cached.snapshot) != layoutKey)
+                {
                     return
                 }
 
                 let previous = self.canvasAnchors[displayID]
                 let merged: CanvasColorAnchor
                 if let previous, !isWindowSwitch {
-                    // Slow EMA keeps the canvas base steady while scrolling past large media.
                     merged = previous.blended(toward: sampledAnchor, alpha: 0.35)
                 } else {
                     merged = sampledAnchor
                 }
 
-                let significantChange = previous.map { $0.maxChannelDelta(to: merged) > 0.015 } ?? true
                 self.canvasAnchors[displayID] = merged
                 self.storeCanvasAnchor(merged, for: layoutKey)
-
-                if self.syncEngine == .realtimeStream {
-                    self.liveStreams[displayID]?.updateCanvasAnchor(merged, strength: self.tuning.canvasAnchor)
-                } else if significantChange && !self.inFlightDisplays.contains(displayID) {
-                    self.unchangedBurstCount[displayID] = 0
-                    self.refreshAllDisplays(forceSample: true)
-                }
+                self.liveStreams[displayID]?.updateCanvasAnchor(merged, strength: self.tuning.canvasAnchor)
             }
         }
     }
@@ -1513,6 +1744,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             win.hasShadow = false
             win.ignoresMouseEvents = true
             win.hidesOnDeactivate = false
+            win.sharingType = .none
             if let screenCS {
                 win.colorSpace = screenCS
             }
@@ -1573,7 +1805,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
-    private func refreshAllDisplays(forceSample: Bool) {
+    private func refreshAllDisplays(forceSample: Bool, deferCapture: Bool = false) {
         guard !isSuspended else { return }
         let now = Date()
         if !lastHasPermission && now.timeIntervalSince(lastPermCheckTime) >= 2.0 {
@@ -1589,24 +1821,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let hasPerm = lastHasPermission
 
         if fillMode == .paused {
-            stopBurstTimer()
-            burstTargets.removeAll()
+            cancelAllPendingSamples()
             displayedAppearance.removeAll()
             lastRenderContext.removeAll()
             let pausedText = "\(L("status.paused")) · \(primaryPolarity().label)"
             updateLiveReadout(
                 summary: pausedText,
-                swatchColor: CGColor(gray: 0.25, alpha: 1),
+                swatchRGB: SIMD3<Float>(0.25, 0.25, 0.25),
+                colorSpace: Self.defaultColorSpace,
                 isTransparent: true
             )
-            let clearColor = CGColor(gray: 0, alpha: 0)
             for (_, entry) in overlays {
                 entry.topView?.updateTop(
                     menuBarHeight: entry.geom.menuBarHeight,
                     cornerOverlap: 0,
                     seamSpans: [],
-                    barColors: [],
-                    cornerColors: [],
+                    barRGB: [],
+                    cornerRGB: [],
                     barSignature: [],
                     cornerSignature: [],
                     topOpacity: 1.0,
@@ -1615,7 +1846,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 )
                 entry.bottomView.updateBottom(
                     seamSpans: [],
-                    color: clearColor,
+                    color: Self.cachedClearColor,
                     visible: false,
                     fadeDuration: 0.07
                 )
@@ -1624,27 +1855,33 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
 
         let mouseLoc = NSEvent.mouseLocation
+        // Fetch the window list ONCE per tick and share across all displays (cuts WindowServer IPC by 1/N).
+        let sharedRawWindowList = WindowInspector.fetchRawWindowList()
         var primarySummary = "\(L("status.noTopWindow")) · \(primaryPolarity().label)"
-        var primarySwatch: CGColor = CGColor(gray: 0.14, alpha: 1)
+        var primarySwatchRGB = SIMD3<Float>(0.14, 0.14, 0.14)
+        var primarySwatchCS = Self.defaultColorSpace
         var primaryTransparent = true
 
         for (displayID, entry) in overlays {
             let geom = entry.geom
-            let snapshot = WindowInspector.snapshot(on: geom)
+            let snapshot = WindowInspector.snapshot(on: geom, rawList: sharedRawWindowList)
+            latestSnapshots[displayID] = CachedWindowSnapshot(
+                snapshot: snapshot,
+                capturedAt: now,
+                generation: layoutGeneration
+            )
             let displayPolarity = polarity(for: displayID)
             let isPrimaryScreen = isButtonScreen(geom.screen) || overlays.count == 1
 
             if snapshot.missionControlActive {
-                extendFastPoll(for: 2.5, reschedule: false)
-                burstTargets.removeValue(forKey: displayID)
+                extendFastPoll(for: 1.8, reschedule: false)
                 liveStreams[displayID]?.setFrozen(true)
-                let clearColor = CGColor(gray: 0, alpha: 0)
                 entry.topView?.updateTop(
                     menuBarHeight: geom.menuBarHeight,
                     cornerOverlap: 0,
                     seamSpans: [],
-                    barColors: [],
-                    cornerColors: [],
+                    barRGB: [],
+                    cornerRGB: [],
                     barSignature: [],
                     cornerSignature: [],
                     topOpacity: CGFloat(tuning.topOpacity),
@@ -1653,12 +1890,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 )
                 entry.bottomView.updateBottom(
                     seamSpans: [],
-                    color: clearColor,
+                    color: Self.cachedClearColor,
                     visible: false,
                     fadeDuration: 0.06
                 )
                 if isPrimaryScreen {
                     primarySummary = "Mission Control · \(displayPolarity.label)"
+                    primarySwatchCS = geom.screen.colorSpace?.cgColorSpace ?? Self.defaultColorSpace
                     primaryTransparent = true
                 }
                 continue
@@ -1676,42 +1914,39 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 return (x1 - x0 > 4) ? (x0...x1) : nil
             }
             let overlap = fillCornerSeam ? cornerOverlapPt : 0
-            let targetCS = geom.screen.colorSpace?.cgColorSpace
-                ?? CGColorSpace(name: CGColorSpace.displayP3)
-                ?? CGColorSpaceCreateDeviceRGB()
-            let oledBlack = CGColor(colorSpace: targetCS, components: [0, 0, 0, 1]) ?? CGColor(gray: 0, alpha: 1)
+            let targetCS = geom.screen.colorSpace?.cgColorSpace ?? Self.defaultColorSpace
 
             // Barless display ("Displays have separate Spaces = OFF" on secondary, or auto-hidden
             // menu bar on non-notched display): never paint over the top strip or run menu-bar sampling.
             if geom.menuBarHeight <= 0 || entry.topView == nil {
-                burstTargets.removeValue(forKey: displayID)
                 liveStreams[displayID]?.setFrozen(true)
                 let showBottom = (fillMode == .pureBlack) && fillBottomSeam && !bottomSpans.isEmpty
                 entry.bottomView.updateBottom(
                     seamSpans: showBottom ? bottomSpans : [],
-                    color: oledBlack,
+                    color: Self.cachedOledBlack,
                     visible: showBottom
                 )
                 if isPrimaryScreen {
                     primarySummary = "\(L("status.menuBarHidden")) · \(displayPolarity.label)"
+                    primarySwatchCS = targetCS
                     primaryTransparent = true
                 }
                 continue
             }
 
             if fillMode == .pureBlack {
-                burstTargets.removeValue(forKey: displayID)
                 displayedAppearance.removeValue(forKey: displayID)
                 lastRenderContext.removeValue(forKey: displayID)
-                let blackAppearance = SampledAppearance.solid(cgColor: oledBlack, luminance: 0, hex: "#000000")
+                let blackAppearance = Self.pureBlackAppearance
                 entry.topView?.updateTop(
                     menuBarHeight: geom.menuBarHeight,
                     cornerOverlap: overlap,
                     seamSpans: spans.isEmpty ? [0...geom.cgFrame.width] : spans,
-                    barColors: blackAppearance.barColors,
-                    cornerColors: blackAppearance.cornerColors,
+                    barRGB: blackAppearance.barRGB,
+                    cornerRGB: blackAppearance.cornerRGB,
                     barSignature: blackAppearance.barSignature,
                     cornerSignature: blackAppearance.cornerSignature,
+                    colorSpace: targetCS,
                     topOpacity: 1.0,
                     maskMenuBarToSpans: false,
                     visible: true
@@ -1719,30 +1954,31 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 let showBottom = fillBottomSeam && !bottomSpans.isEmpty
                 entry.bottomView.updateBottom(
                     seamSpans: showBottom ? bottomSpans : [],
-                    color: oledBlack,
+                    color: Self.cachedOledBlack,
                     visible: showBottom
                 )
                 if isPrimaryScreen {
                     primarySummary = "\(L("fillMode.pureBlack.title")) · #000000 · \(displayPolarity.label)"
-                    primarySwatch = oledBlack
+                    primarySwatchRGB = blackAppearance.primaryRGB
+                    primarySwatchCS = targetCS
                     primaryTransparent = false
                 }
                 continue
             }
 
             guard !topWindows.isEmpty else {
-                burstTargets.removeValue(forKey: displayID)
                 liveStreams[displayID]?.setFrozen(true)
                 lastSampledLayout.removeValue(forKey: displayID)
                 lastSampledBounds.removeValue(forKey: displayID)
+                lastSampledTitles.removeValue(forKey: displayID)
                 displayedAppearance.removeValue(forKey: displayID)
                 lastRenderContext.removeValue(forKey: displayID)
                 entry.topView?.updateTop(
                     menuBarHeight: geom.menuBarHeight,
                     cornerOverlap: 0,
                     seamSpans: [],
-                    barColors: [],
-                    cornerColors: [],
+                    barRGB: [],
+                    cornerRGB: [],
                     barSignature: [],
                     cornerSignature: [],
                     topOpacity: CGFloat(tuning.topOpacity),
@@ -1751,52 +1987,55 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 )
                 entry.bottomView.updateBottom(
                     seamSpans: [],
-                    color: oledBlack,
+                    color: Self.cachedOledBlack,
                     visible: false,
                     fadeDuration: 0.07
                 )
+                sampleWallpaperFallbackIfNeeded(displayID: displayID, entry: entry)
                 continue
             }
 
             let ownerLabel = combinedOwnerName(for: topWindows)
             let orderedIDs = topWindows.map(\.windowID)
-            let layoutKey = TopLayoutKey(windowIDs: orderedIDs)
+            let layoutKey = TopLayoutKey(snapshot: snapshot)
             let boundsList = topWindows.map(\.cgBounds)
+            let titles = topWindows.map(\.windowTitle)
 
             if !hasPerm {
-                burstTargets.removeValue(forKey: displayID)
-                let fallback = CGColor(colorSpace: targetCS, components: [0.08, 0.08, 0.09, 0.92])
-                    ?? CGColor(gray: 0.08, alpha: 0.92)
-                let fbAppearance = SampledAppearance.solid(cgColor: fallback, luminance: 0.08, hex: "#141417")
+                let fbAppearance = Self.permissionFallbackAppearance
                 entry.topView?.updateTop(
                     menuBarHeight: geom.menuBarHeight,
                     cornerOverlap: overlap,
                     seamSpans: spans,
-                    barColors: fbAppearance.barColors,
-                    cornerColors: fbAppearance.cornerColors,
+                    barRGB: fbAppearance.barRGB,
+                    cornerRGB: fbAppearance.cornerRGB,
                     barSignature: fbAppearance.barSignature,
                     cornerSignature: fbAppearance.cornerSignature,
+                    colorSpace: targetCS,
                     topOpacity: CGFloat(tuning.topOpacity),
                     visible: true
                 )
                 let showBottom = fillBottomSeam && !bottomSpans.isEmpty
                 entry.bottomView.updateBottom(
                     seamSpans: showBottom ? bottomSpans : [],
-                    color: oledBlack,
+                    color: Self.cachedOledBlack,
                     visible: showBottom
                 )
                 if isPrimaryScreen {
                     primarySummary = "\(ownerLabel) · \(L("status.waitingPermission"))"
-                    primarySwatch = fallback
+                    primarySwatchRGB = fbAppearance.primaryRGB
+                    primarySwatchCS = targetCS
                     primaryTransparent = false
                 }
                 continue
             }
 
             let changedWindow = lastSampledLayout[displayID] != orderedIDs
-            let changedBounds = lastSampledBounds[displayID] != boundsList
+            let changedBounds = !changedWindow && lastSampledBounds[displayID] != boundsList
+            let hadPriorTitles = (lastSampledTitles[displayID] != nil)
+            let changedTitle = !changedWindow && !changedBounds && hadPriorTitles && lastSampledTitles[displayID] != titles
             if changedWindow || changedBounds {
-                extendFastPoll(for: 2.5, reschedule: false)
+                extendFastPoll(for: 1.5, reschedule: false)
             }
             if changedWindow {
                 canvasAnchors[displayID] = canvasAnchorCache[layoutKey]
@@ -1819,14 +2058,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     bottomSpans: bottomSpans,
                     targetCS: targetCS
                 )
-                let activeTransition = (now < burstUntil)
-                    ? max(0.10, tuning.transitionDuration * 0.78)
-                    : tuning.transitionDuration
                 let crossfade = changedWindow
-                    ? min(0.22, tuning.transitionDuration * 0.6)
-                    : activeTransition
+                    ? min(0.24, max(0.18, tuning.transitionDuration * 0.62))
+                    : tuning.transitionDuration
                 var displaySummary = primarySummary
-                var swatch: CGColor?
+                var swatchRGB = immediate.primaryRGB
                 var isTransparent = false
                 applySampledAppearance(
                     immediate,
@@ -1839,16 +2075,18 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     targetCS: targetCS,
                     colorCrossfadeDuration: crossfade,
                     summary: &displaySummary,
-                    swatchColor: &swatch,
+                    swatchRGB: &swatchRGB,
                     isTransparentSwatch: &isTransparent
                 )
                 if isPrimaryScreen {
                     primarySummary = displaySummary
-                    primarySwatch = swatch ?? immediate.primaryColor
+                    primarySwatchRGB = swatchRGB
+                    primarySwatchCS = targetCS
                     primaryTransparent = isTransparent
                 }
             } else if isPrimaryScreen {
                 primarySummary = "\(ownerLabel) · \(L("status.sampling")) · \(displayPolarity.label)"
+                primarySwatchCS = targetCS
             }
 
             // Hover / Menu Sampling Freeze: avoid sampling while cursor is in menu bar or a popup menu is open.
@@ -1858,21 +2096,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 mouseLoc.x <= geom.screen.frame.maxX
             let samplingFrozen = snapshot.overlayBlocksCapture || cursorInMenuBar
 
-            if !samplingFrozen {
-                scheduleCanvasAnchorRefreshIfNeeded(
-                    displayID: displayID,
-                    layoutKey: layoutKey,
-                    boundsList: boundsList,
-                    screenCGFrame: geom.cgFrame,
-                    targetCS: targetCS,
-                    activeOverlayPIDs: snapshot.activeSystemOverlayPIDs,
-                    force: forceSample || changedBounds,
-                    isWindowSwitch: changedWindow
-                )
-            }
-
             if syncEngine == .realtimeStream {
-                burstTargets.removeValue(forKey: displayID)
+                if !samplingFrozen {
+                    scheduleRealtimeCanvasAnchorIfNeeded(
+                        displayID: displayID,
+                        layoutKey: layoutKey,
+                        boundsList: boundsList,
+                        screenCGFrame: geom.cgFrame,
+                        targetCS: targetCS,
+                        activeOverlayPIDs: snapshot.activeSystemOverlayPIDs,
+                        force: forceSample || changedBounds || changedTitle,
+                        isWindowSwitch: changedWindow
+                    )
+                }
+                if wallpaperNeedsSample.contains(displayID) {
+                    sampleWallpaperFallbackIfNeeded(displayID: displayID, entry: entry)
+                }
                 let fracs = windowFracs(for: topWindows, on: geom)
                 let unionStartFrac = fracs.map(\.lowerBound).min() ?? 0.0
                 let unionEndFrac = fracs.map(\.upperBound).max() ?? 1.0
@@ -1888,164 +2127,333 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     canvasAnchor: (tuning.canvasAnchor > 0.001) ? canvasAnchors[displayID] : nil,
                     canvasAnchorStrength: tuning.canvasAnchor
                 )
+                lastSampledLayout[displayID] = orderedIDs
+                lastSampledBounds[displayID] = boundsList
+                lastSampledTitles[displayID] = titles
                 continue
             }
 
-            burstTargets[displayID] = BurstTarget(
-                layoutKey: layoutKey,
-                orderedWindowIDs: orderedIDs,
-                ownerName: ownerLabel,
-                boundsList: boundsList,
-                activeOverlayPIDs: snapshot.activeSystemOverlayPIDs,
-                spans: spans,
-                bottomSpans: bottomSpans,
-                isFrozen: samplingFrozen
-            )
+            guard !deferCapture && (forceSample || pendingWorkspaceRefreshWorkItem == nil) else { continue }
 
-            // Smart Adaptive Burst: 30fps (33ms) active -> 4fps (250ms) unchanged backoff;
-            // deep idle backs off 1.5s -> 3.0s -> 6.0s (2.5s -> 5.0s -> 10.0s LPM) when unchanged.
-            let elapsed = now.timeIntervalSince(lastSampleTime[displayID] ?? .distantPast)
-            let shouldSample: Bool
-            if forceSample || changedWindow || changedBounds {
+            // Strictly event-driven Smart Burst: 0 idle captures/sec when window layout, bounds, and
+            // titles are static. Captures only fire on real topology/title/theme/user events.
+            let frontWindowID = orderedIDs[0]
+            var shouldSample = false
+            var reason: SampleTriggerReason = .poll
+            var forceCanvasAnchor = false
+
+            if forceSample {
                 shouldSample = true
-            } else if now < burstUntil, burstTimer != nil {
-                shouldSample = false
-            } else {
-                let unchanged = unchangedBurstCount[displayID] ?? 0
-                let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-                let idleInterval: TimeInterval
-                if unchanged == 0 {
-                    idleInterval = lowPower ? 2.5 : 1.5
-                } else if unchanged < 3 {
-                    idleInterval = lowPower ? 5.0 : 3.0
-                } else {
-                    idleInterval = lowPower ? 10.0 : 6.0
+                reason = .workspace
+                forceCanvasAnchor = (canvasAnchors[displayID] == nil)
+                    || (now.timeIntervalSince(lastCanvasSampleTime[displayID] ?? .distantPast) >= 15.0)
+            } else if changedWindow {
+                shouldSample = true
+                reason = .workspace
+                forceCanvasAnchor = (canvasAnchors[displayID] == nil)
+            } else if changedBounds {
+                let lastBoundsCap = lastBoundsCaptureTime[displayID] ?? .distantPast
+                if !isMouseDragging || now.timeIntervalSince(lastBoundsCap) >= BurstBackoff.dragCaptureMinInterval {
+                    shouldSample = true
+                    reason = .poll
+                    lastBoundsCaptureTime[displayID] = now
+                    forceCanvasAnchor = (now.timeIntervalSince(lastCanvasSampleTime[displayID] ?? .distantPast) >= 10.0)
                 }
-                shouldSample = elapsed >= idleInterval
+            } else if changedTitle {
+                lastSampledTitles[displayID] = titles
+                let cooldownUntil = titleTriggerCooldownUntil[frontWindowID] ?? .distantPast
+                if now >= cooldownUntil {
+                    shouldSample = true
+                    reason = .titleChange
+                    // Refresh canvas anchor atomically in the same single capture on tab/page switch.
+                    forceCanvasAnchor = true
+                }
+            } else if cachedAppearances[displayID] == nil {
+                shouldSample = true
+                reason = .poll
+                forceCanvasAnchor = (canvasAnchors[displayID] == nil)
             }
 
             if !samplingFrozen && shouldSample && !inFlightDisplays.contains(displayID) {
-                inFlightDisplays.insert(displayID)
-                let capturedLayoutKey = layoutKey
-                let capturedOrderedIDs = orderedIDs
-                let capturedBoundsList = boundsList
-                let capturedOwnerName = ownerLabel
-                let screenCGFrame = geom.cgFrame
-                let backingScale = geom.screen.backingScaleFactor
-                let activeOverlayPIDs = snapshot.activeSystemOverlayPIDs
-                let capturedPolarity = displayPolarity
-                let capturedGuard = applyContrastGuard
-                let capturedSpread = tuning.horizontalSpread
-                let capturedCap = tuning.brightnessCap
-                let capturedAnchorStrength = tuning.canvasAnchor
-                let capturedAnchor = (capturedAnchorStrength > 0.001) ? canvasAnchors[displayID] : nil
-                let isWindowSwitch = changedWindow
-
-                Task {
-                    let sampled = await sampler.sampleCompositedTopAppearance(
-                        displayID: displayID,
-                        screenCGFrame: screenCGFrame,
-                        windowBoundsListCG: capturedBoundsList,
-                        targetColorSpace: targetCS,
-                        backingScale: backingScale,
-                        activeOverlayPIDs: activeOverlayPIDs,
-                        glyphPolarity: capturedPolarity,
-                        applyContrastGuard: capturedGuard,
-                        horizontalSpread: capturedSpread,
-                        brightnessCap: capturedCap,
-                        canvasAnchor: capturedAnchor,
-                        canvasAnchorStrength: capturedAnchorStrength
-                    )
-                    await MainActor.run {
-                        self.inFlightDisplays.remove(displayID)
-                        self.lastSampledLayout[displayID] = capturedOrderedIDs
-                        self.lastSampledBounds[displayID] = capturedBoundsList
-                        self.lastSampleTime[displayID] = Date()
-
-                        guard !self.isSuspended, let currentEntry = self.overlays[displayID] else { return }
-                        let freshSnap = WindowInspector.snapshot(on: currentEntry.geom)
-                        guard !freshSnap.missionControlActive,
-                              !freshSnap.topWindows.isEmpty,
-                              TopLayoutKey(windows: freshSnap.topWindows) == capturedLayoutKey,
-                              self.polarity(for: displayID) == capturedPolarity,
-                              self.applyContrastGuard == capturedGuard,
-                              self.tuning.horizontalSpread == capturedSpread,
-                              self.tuning.brightnessCap == capturedCap,
-                              self.tuning.canvasAnchor == capturedAnchorStrength,
-                              let sampled
-                        else {
-                            return
-                        }
-
-                        let freshSpans: [ClosedRange<CGFloat>] = freshSnap.topWindows.compactMap { win in
-                            let x0 = max(0, win.cgBounds.minX - currentEntry.geom.cgFrame.minX)
-                            let x1 = min(currentEntry.geom.cgFrame.width, win.cgBounds.maxX - currentEntry.geom.cgFrame.minX)
-                            return (x1 - x0 > 4) ? (x0...x1) : nil
-                        }
-                        let freshBottomSpans: [ClosedRange<CGFloat>] = freshSnap.bottomWindows.compactMap { win in
-                            let x0 = max(0, win.cgBounds.minX - currentEntry.geom.cgFrame.minX)
-                            let x1 = min(currentEntry.geom.cgFrame.width, win.cgBounds.maxX - currentEntry.geom.cgFrame.minX)
-                            return (x1 - x0 > 4) ? (x0...x1) : nil
-                        }
-                        self.finishOneShotSample(
-                            sampled,
-                            displayID: displayID,
-                            layoutKey: capturedLayoutKey,
-                            ownerName: capturedOwnerName,
-                            entry: currentEntry,
-                            spans: freshSpans,
-                            bottomSpans: freshBottomSpans,
-                            capturedPolarity: capturedPolarity,
-                            targetCS: targetCS,
-                            isWindowSwitch: isWindowSwitch
-                        )
-                    }
-                }
+                launchUnifiedSample(
+                    displayID: displayID,
+                    entry: entry,
+                    layoutKey: layoutKey,
+                    orderedIDs: orderedIDs,
+                    boundsList: boundsList,
+                    titles: titles,
+                    ownerLabel: ownerLabel,
+                    spans: spans,
+                    bottomSpans: bottomSpans,
+                    activeOverlayPIDs: snapshot.activeSystemOverlayPIDs,
+                    targetCS: targetCS,
+                    isWindowSwitch: changedWindow,
+                    forceCanvasAnchor: forceCanvasAnchor,
+                    reason: reason
+                )
             }
         }
 
         updateLiveReadout(
             summary: primarySummary,
-            swatchColor: primarySwatch,
+            swatchRGB: primarySwatchRGB,
+            colorSpace: primarySwatchCS,
             isTransparent: primaryTransparent
         )
         reschedulePollTimerIfNeeded(now: now)
+    }
+
+    private func launchUnifiedSample(
+        displayID: CGDirectDisplayID,
+        entry: DisplayOverlay,
+        layoutKey: TopLayoutKey,
+        orderedIDs: [CGWindowID],
+        boundsList: [CGRect],
+        titles: [String],
+        ownerLabel: String,
+        spans: [ClosedRange<CGFloat>],
+        bottomSpans: [ClosedRange<CGFloat>],
+        activeOverlayPIDs: Set<pid_t>,
+        targetCS: CGColorSpace,
+        isWindowSwitch: Bool,
+        forceCanvasAnchor: Bool,
+        reason: SampleTriggerReason
+    ) {
+        let now = Date()
+        inFlightDisplays.insert(displayID)
+
+        let screenCGFrame = entry.geom.cgFrame
+        let menuBarHeight = entry.geom.menuBarHeight
+        let isPrimary = isButtonScreen(entry.geom.screen)
+        let capturedPolarity = polarity(for: displayID)
+        let capturedGuard = applyContrastGuard
+        let capturedSpread = tuning.horizontalSpread
+        let capturedCap = tuning.brightnessCap
+        let capturedAnchorStrength = tuning.canvasAnchor
+        let existingAnchor = (capturedAnchorStrength > 0.001) ? canvasAnchors[displayID] : nil
+
+        let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        let canvasStaleInterval: TimeInterval = lowPower ? 30.0 : 20.0
+        let canvasAge = now.timeIntervalSince(lastCanvasSampleTime[displayID] ?? .distantPast)
+        let includeCanvasAnchor = (capturedAnchorStrength > 0.001)
+            && (forceCanvasAnchor || existingAnchor == nil || canvasAge >= canvasStaleInterval)
+        let includeWallpaper = wallpaperNeedsSample.contains(displayID)
+        let capturedGeneration = layoutGeneration
+
+        let resetCanvasAnchor: Bool
+        if case .titleChange = reason {
+            resetCanvasAnchor = true
+        } else {
+            resetCanvasAnchor = isWindowSwitch
+        }
+
+        Task {
+            let result = await sampler.sampleUnified(
+                displayID: displayID,
+                screenCGFrame: screenCGFrame,
+                menuBarHeight: menuBarHeight,
+                windowBoundsListCG: boundsList,
+                targetColorSpace: targetCS,
+                activeOverlayPIDs: activeOverlayPIDs,
+                glyphPolarity: capturedPolarity,
+                applyContrastGuard: capturedGuard,
+                horizontalSpread: capturedSpread,
+                brightnessCap: capturedCap,
+                existingCanvasAnchor: existingAnchor,
+                canvasAnchorStrength: capturedAnchorStrength,
+                includeCanvasAnchor: includeCanvasAnchor,
+                includeWallpaper: includeWallpaper,
+                isWindowSwitch: resetCanvasAnchor
+            )
+            await MainActor.run {
+                self.inFlightDisplays.remove(displayID)
+                let completedAt = Date()
+                self.lastSampleTime[displayID] = completedAt
+
+                guard !self.isSuspended,
+                      self.syncEngine == .scrollBurst,
+                      self.fillMode == .ambient,
+                      let currentEntry = self.overlays[displayID],
+                      let result
+                else {
+                    return
+                }
+
+                var secondaryPolarityChanged = false
+                if let wallSample = result.wallpaperLuminance {
+                    secondaryPolarityChanged = self.applyWallpaperSample(
+                        wallSample,
+                        for: displayID,
+                        isPrimary: isPrimary,
+                        allowResample: false
+                    )
+                }
+
+                if let freshAnchor = result.canvasAnchor {
+                    self.canvasAnchors[displayID] = freshAnchor
+                    self.storeCanvasAnchor(freshAnchor, for: layoutKey)
+                    self.lastCanvasSampleTime[displayID] = completedAt
+                }
+
+                if secondaryPolarityChanged {
+                    self.invalidateColorCaches()
+                    self.refreshAllDisplays(forceSample: true)
+                    return
+                }
+
+                // Reuse cached window snapshot when topology hasn't changed, avoiding a redundant
+                // post-capture CGWindowListCopyWindowInfo IPC to WindowServer.
+                let resolvedSpans: [ClosedRange<CGFloat>]
+                let resolvedBottomSpans: [ClosedRange<CGFloat>]
+                if let cached = self.latestSnapshots[displayID],
+                   cached.generation == capturedGeneration,
+                   completedAt.timeIntervalSince(cached.capturedAt) < 0.35
+                {
+                    guard !cached.snapshot.missionControlActive,
+                          !cached.snapshot.topWindows.isEmpty,
+                          TopLayoutKey(snapshot: cached.snapshot) == layoutKey
+                    else {
+                        return
+                    }
+                    resolvedSpans = spans
+                    resolvedBottomSpans = bottomSpans
+                } else {
+                    let freshSnap = WindowInspector.snapshot(on: currentEntry.geom)
+                    self.latestSnapshots[displayID] = CachedWindowSnapshot(
+                        snapshot: freshSnap,
+                        capturedAt: completedAt,
+                        generation: self.layoutGeneration
+                    )
+                    guard !freshSnap.missionControlActive,
+                          !freshSnap.topWindows.isEmpty,
+                          TopLayoutKey(snapshot: freshSnap) == layoutKey
+                    else {
+                        return
+                    }
+                    resolvedSpans = freshSnap.topWindows.compactMap { win in
+                        let x0 = max(0, win.cgBounds.minX - currentEntry.geom.cgFrame.minX)
+                        let x1 = min(currentEntry.geom.cgFrame.width, win.cgBounds.maxX - currentEntry.geom.cgFrame.minX)
+                        return (x1 - x0 > 4) ? (x0...x1) : nil
+                    }
+                    resolvedBottomSpans = freshSnap.bottomWindows.compactMap { win in
+                        let x0 = max(0, win.cgBounds.minX - currentEntry.geom.cgFrame.minX)
+                        let x1 = min(currentEntry.geom.cgFrame.width, win.cgBounds.maxX - currentEntry.geom.cgFrame.minX)
+                        return (x1 - x0 > 4) ? (x0...x1) : nil
+                    }
+                }
+
+                guard self.polarity(for: displayID) == capturedPolarity,
+                      self.applyContrastGuard == capturedGuard,
+                      self.tuning.horizontalSpread == capturedSpread,
+                      self.tuning.brightnessCap == capturedCap,
+                      self.tuning.canvasAnchor == capturedAnchorStrength,
+                      let sampled = result.appearance
+                else {
+                    return
+                }
+
+                self.lastSampledLayout[displayID] = orderedIDs
+                self.lastSampledBounds[displayID] = boundsList
+                self.lastSampledTitles[displayID] = titles
+
+                self.finishOneShotSample(
+                    sampled,
+                    displayID: displayID,
+                    layoutKey: layoutKey,
+                    frontWindowID: orderedIDs[0],
+                    ownerName: ownerLabel,
+                    entry: currentEntry,
+                    spans: resolvedSpans,
+                    bottomSpans: resolvedBottomSpans,
+                    capturedPolarity: capturedPolarity,
+                    targetCS: targetCS,
+                    isWindowSwitch: isWindowSwitch,
+                    reason: reason
+                )
+            }
+        }
     }
 
     private func finishOneShotSample(
         _ sampled: SampledAppearance,
         displayID: CGDirectDisplayID,
         layoutKey: TopLayoutKey,
+        frontWindowID: CGWindowID,
         ownerName: String,
         entry: DisplayOverlay,
         spans: [ClosedRange<CGFloat>],
         bottomSpans: [ClosedRange<CGFloat>],
         capturedPolarity: MenuBarGlyphPolarity,
         targetCS: CGColorSpace,
-        isWindowSwitch: Bool
+        isWindowSwitch: Bool,
+        reason: SampleTriggerReason
     ) {
+        let previous = cachedAppearances[displayID]
+        let perceptuallyChanged = previous.map {
+            sampled.maxRGBDelta(to: $0) >= BurstBackoff.perceptualDeltaThreshold
+        } ?? true
+
         cachedAppearances[displayID] = sampled
         storeWindowColor(sampled, for: layoutKey)
-
-        let sameSignature = (sampled.barSignature == lastBurstBarSig[displayID] && sampled.cornerSignature == lastBurstCornerSig[displayID])
-        lastBurstBarSig[displayID] = sampled.barSignature
-        lastBurstCornerSig[displayID] = sampled.cornerSignature
-
-        let now = Date()
-        let isBurstActive = (now < burstUntil)
-        let isThemeTransition = (now < themeTransitionUntil)
         displayedAppearance[displayID] = sampled
 
-        unchangedBurstCount[displayID] = BurstBackoff.nextUnchangedCount(
-            current: unchangedBurstCount[displayID] ?? 0,
-            isWindowSwitch: isWindowSwitch,
-            sameSignature: sameSignature
-        )
+        let now = Date()
+        let isThemeTransition = (now < themeTransitionUntil)
 
-        // If an idle sample caught an ongoing color change (e.g. app theme/tab/wallpaper switch
-        // without click/scroll), kick a short transition burst to track subsequent frames smoothly.
-        if !isBurstActive && !isWindowSwitch && !sameSignature {
-            startTransitionBurst(duration: 0.95, triggerImmediate: false)
+        // Update bounded adaptive state per trigger reason (zero runaway bursts).
+        switch reason {
+        case .titleChange:
+            if perceptuallyChanged {
+                titleUnchangedStreak[frontWindowID] = 0
+                titleTriggerCooldownUntil[frontWindowID] = now.addingTimeInterval(0.4)
+                layoutStaticScrollStreak[frontWindowID] = 0
+                lastStaticScrollProbeTime.removeValue(forKey: frontWindowID)
+            } else {
+                let streak = min(4, (titleUnchangedStreak[frontWindowID] ?? 0) + 1)
+                titleUnchangedStreak[frontWindowID] = streak
+                let backoff: TimeInterval = (streak == 1) ? 2.0 : (streak == 2 ? 5.0 : 12.0)
+                titleTriggerCooldownUntil[frontWindowID] = now.addingTimeInterval(backoff)
+            }
+
+        case .clickProbe:
+            if perceptuallyChanged {
+                layoutStaticScrollStreak[frontWindowID] = 0
+                lastStaticClickProbeTime.removeValue(forKey: frontWindowID)
+                pendingClickSettleWorkItem?.cancel()
+                let settle = DispatchWorkItem { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.pendingClickSettleWorkItem = nil
+                        self.performTargetedSample(reason: .clickSettle, onlyCursorDisplay: true)
+                    }
+                }
+                pendingClickSettleWorkItem = settle
+                DispatchQueue.main.asyncAfter(deadline: .now() + BurstBackoff.clickSettleDelay, execute: settle)
+            } else {
+                lastStaticClickProbeTime[frontWindowID] = now
+            }
+
+        case .scrollMid:
+            if perceptuallyChanged {
+                scrollGestureSawChange = true
+                scrollUnchangedInGesture = 0
+                layoutStaticScrollStreak[frontWindowID] = 0
+            } else {
+                // Smoothly step down mid-scroll cadence (0.16s -> 0.55s -> 1.20s) without going blind.
+                scrollUnchangedInGesture = min(6, scrollUnchangedInGesture + 1)
+            }
+
+        case .scrollSettle(let sawChangeInGesture):
+            if perceptuallyChanged || sawChangeInGesture {
+                layoutStaticScrollStreak[frontWindowID] = 0
+                lastStaticScrollProbeTime.removeValue(forKey: frontWindowID)
+            } else {
+                layoutStaticScrollStreak[frontWindowID] = min(4, (layoutStaticScrollStreak[frontWindowID] ?? 0) + 1)
+                lastStaticScrollProbeTime[frontWindowID] = now
+            }
+
+        case .poll, .workspace, .clickSettle:
+            break
         }
 
         let currentOverlap = fillCornerSeam ? cornerOverlapPt : 0
@@ -2061,13 +2469,29 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         let emaGlideScale = 0.72 + (1.0 - tuning.emaFactor) * 0.65
         let smoothDuration = max(0.14, tuning.transitionDuration * emaGlideScale)
-        let crossfade = (now < knobPreviewUntil)
-            ? 0.04
-            : (isThemeTransition
-                ? max(0.24, smoothDuration)
-                : (isWindowSwitch ? min(0.24, smoothDuration * 0.85) : smoothDuration))
+        // Keep crossfade duration longer than the active ~65ms motion cadence so consecutive frames
+        // continuously bend the 60fps OKLab spring velocity (fluid liquid glide, zero slideshow).
+        let crossfade: CFTimeInterval
+        if now < knobPreviewUntil {
+            crossfade = 0.04
+        } else if isThemeTransition {
+            crossfade = max(0.26, smoothDuration * 0.95)
+        } else if isWindowSwitch {
+            crossfade = min(0.24, max(0.18, smoothDuration * 0.62))
+        } else {
+            switch reason {
+            case .scrollMid:
+                crossfade = min(0.30, max(0.22, smoothDuration * 0.76))
+            case .scrollSettle:
+                crossfade = min(0.28, max(0.20, smoothDuration * 0.72))
+            case .clickProbe, .clickSettle, .titleChange:
+                crossfade = min(0.26, max(0.20, smoothDuration * 0.68))
+            default:
+                crossfade = min(0.30, max(0.20, smoothDuration * 0.75))
+            }
+        }
         var updatedSummary = activeSummary
-        var swatch: CGColor?
+        var swatchRGB = sampled.primaryRGB
         var isTransparent = false
         applySampledAppearance(
             sampled,
@@ -2080,13 +2504,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             targetCS: targetCS,
             colorCrossfadeDuration: crossfade,
             summary: &updatedSummary,
-            swatchColor: &swatch,
+            swatchRGB: &swatchRGB,
             isTransparentSwatch: &isTransparent
         )
         if isButtonScreen(entry.geom.screen) || overlays.count == 1 {
             updateLiveReadout(
                 summary: updatedSummary,
-                swatchColor: swatch ?? sampled.primaryColor,
+                swatchRGB: swatchRGB,
+                colorSpace: targetCS,
                 isTransparent: isTransparent
             )
         }
@@ -2122,28 +2547,31 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         targetCS: CGColorSpace,
         colorCrossfadeDuration: CFTimeInterval = 0.36,
         summary: inout String,
-        swatchColor: inout CGColor?,
+        swatchRGB: inout SIMD3<Float>,
         isTransparentSwatch: inout Bool
     ) {
         let geom = entry.geom
-        let oledBlack = CGColor(colorSpace: targetCS, components: [0, 0, 0, 1]) ?? CGColor(gray: 0, alpha: 1)
+        let oledBlack = Self.cachedOledBlack
         let baseOpacity = CGFloat(tuning.topOpacity)
         let bgLuma = displayWallpaperLuminance[geom.displayID]
         let barLuminance = SampledAppearance.meanLuminance(of: sampled.barRGB, fallback: sampled.averageLuminance)
         let cornerLuminance = SampledAppearance.meanLuminance(of: sampled.cornerRGB, fallback: sampled.averageLuminance)
-        let barOpacity = CGFloat(TuningParameters.effectiveTopOpacity(
+        let solidS = CGFloat(max(0.0, min(1.0, sampled.solidStrength)))
+        let dynamicBarOpacity = CGFloat(TuningParameters.effectiveTopOpacity(
             baseOpacity: tuning.topOpacity,
             appliedLuminance: min(barLuminance, cornerLuminance),
             wallpaperLuminance: bgLuma
         ))
-        let rawOpacity = CGFloat(TuningParameters.effectiveTopOpacity(
+        let dynamicRawOpacity = CGFloat(TuningParameters.effectiveTopOpacity(
             baseOpacity: tuning.topOpacity,
             appliedLuminance: cornerLuminance,
             wallpaperLuminance: bgLuma
         ))
-        // Two-layer Liquid Glass veil: raw original app colors always flow from `cornerLayer` into
-        // the menu bar base while the contrast-protected `barRGB` veil floats softly over the glyph zone.
-        let scrimVeilOpacity: CGFloat = 1.0
+        let barOpacity = dynamicBarOpacity + (1.0 - dynamicBarOpacity) * solidS
+        let rawOpacity = dynamicRawOpacity + (1.0 - dynamicRawOpacity) * solidS
+        // Smoothly attenuate the two-layer Liquid Glass veil toward 0.0 as solidStrength -> 1.0
+        // so transitions between solid chrome and colorful scrolling banners melt seamlessly.
+        let scrimVeilOpacity: CGFloat = 1.0 - solidS
         let isContrastConflict = (glyphPolarity == .lightText)
             ? (sampled.averageLuminance > lightLuminanceThreshold)
             : (sampled.averageLuminance < 0.45)
@@ -2161,8 +2589,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 seamSpans: spans,
                 barRGB: sampled.barRGB,
                 cornerRGB: sampled.cornerRGB,
-                barColors: sampled.barColors,
-                cornerColors: sampled.cornerColors,
                 barSignature: sampled.barSignature,
                 cornerSignature: sampled.cornerSignature,
                 colorSpace: targetCS,
@@ -2178,7 +2604,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             )
             appliedHex = sampled.appliedHex
             appliedOpacity = barOpacity
-            swatchColor = sampled.primaryColor
+            swatchRGB = sampled.primaryRGB
             isTransparentSwatch = false
             summary = "\(ownerName) · \(appliedHex) · \(glyphPolarity.label)"
 
@@ -2189,8 +2615,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 seamSpans: spans,
                 barRGB: sampled.cornerRGB,
                 cornerRGB: sampled.cornerRGB,
-                barColors: sampled.cornerColors,
-                cornerColors: sampled.cornerColors,
                 barSignature: sampled.cornerSignature,
                 cornerSignature: sampled.cornerSignature,
                 colorSpace: targetCS,
@@ -2207,8 +2631,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             appliedHex = sampled.primaryHex
             appliedOpacity = rawOpacity
             appliedSeamRawOpacity = 0.0
-            let midIdx = min(max(0, sampled.cornerColors.count - 1), ColorSampler.profileStopCount / 2)
-            swatchColor = sampled.cornerColors.isEmpty ? sampled.primaryColor : sampled.cornerColors[midIdx]
+            let midIdx = min(max(0, sampled.cornerRGB.count - 1), ColorSampler.profileStopCount / 2)
+            swatchRGB = sampled.cornerRGB.isEmpty ? sampled.primaryRGB : sampled.cornerRGB[midIdx]
             isTransparentSwatch = false
             summary = "\(ownerName) · \(appliedHex) · \(glyphPolarity.label)"
 
@@ -2218,8 +2642,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     menuBarHeight: geom.menuBarHeight,
                     cornerOverlap: 0,
                     seamSpans: [],
-                    barColors: [],
-                    cornerColors: [],
+                    barRGB: [],
+                    cornerRGB: [],
                     barSignature: [],
                     cornerSignature: [],
                     topOpacity: baseOpacity,
@@ -2237,7 +2661,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 appliedHex = transparentLabel
                 appliedOpacity = 0.0
                 appliedSeamRawOpacity = 0.0
-                swatchColor = CGColor(gray: 0, alpha: 0)
+                swatchRGB = .zero
                 isTransparentSwatch = true
                 summary = "\(ownerName) · \(transparentLabel) · \(glyphPolarity.label)"
             } else {
@@ -2247,8 +2671,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     seamSpans: spans,
                     barRGB: sampled.barRGB,
                     cornerRGB: sampled.cornerRGB,
-                    barColors: sampled.barColors,
-                    cornerColors: sampled.cornerColors,
                     barSignature: sampled.barSignature,
                     cornerSignature: sampled.cornerSignature,
                     colorSpace: targetCS,
@@ -2264,16 +2686,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 )
                 appliedHex = sampled.appliedHex
                 appliedOpacity = barOpacity
-                swatchColor = sampled.primaryColor
+                swatchRGB = sampled.primaryRGB
                 isTransparentSwatch = false
                 summary = "\(ownerName) · \(appliedHex) · \(glyphPolarity.label)"
             }
 
         case .darkTint:
             if isContrastConflict {
-                let tint = CGColor(colorSpace: targetCS, components: [0.078, 0.078, 0.086, 0.94])
-                    ?? CGColor(gray: 0.08, alpha: 0.94)
-                let tintAppearance = SampledAppearance.solid(cgColor: tint, luminance: 0.08, hex: "#141416")
+                let tintAppearance = Self.darkTintAppearance
                 let tintOpacity = CGFloat(TuningParameters.effectiveTopOpacity(
                     baseOpacity: tuning.topOpacity,
                     appliedLuminance: 0.08,
@@ -2285,8 +2705,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     seamSpans: spans,
                     barRGB: tintAppearance.barRGB,
                     cornerRGB: tintAppearance.cornerRGB,
-                    barColors: tintAppearance.barColors,
-                    cornerColors: tintAppearance.cornerColors,
                     barSignature: tintAppearance.barSignature,
                     cornerSignature: tintAppearance.cornerSignature,
                     colorSpace: targetCS,
@@ -2304,7 +2722,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 appliedHex = "#141416"
                 appliedOpacity = tintOpacity
                 appliedSeamRawOpacity = 0.0
-                swatchColor = tint
+                swatchRGB = tintAppearance.primaryRGB
                 isTransparentSwatch = false
                 summary = "\(ownerName) · #141416 · \(glyphPolarity.label)"
             } else {
@@ -2314,8 +2732,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     seamSpans: spans,
                     barRGB: sampled.barRGB,
                     cornerRGB: sampled.cornerRGB,
-                    barColors: sampled.barColors,
-                    cornerColors: sampled.cornerColors,
                     barSignature: sampled.barSignature,
                     cornerSignature: sampled.cornerSignature,
                     colorSpace: targetCS,
@@ -2331,22 +2747,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 )
                 appliedHex = sampled.appliedHex
                 appliedOpacity = barOpacity
-                swatchColor = sampled.primaryColor
+                swatchRGB = sampled.primaryRGB
                 isTransparentSwatch = false
                 summary = "\(ownerName) · \(appliedHex) · \(glyphPolarity.label)"
             }
 
         case .pureBlack:
             if isContrastConflict {
-                let blackAppearance = SampledAppearance.solid(cgColor: oledBlack, luminance: 0, hex: "#000000")
+                let blackAppearance = Self.pureBlackAppearance
                 entry.topView?.updateTop(
                     menuBarHeight: geom.menuBarHeight,
                     cornerOverlap: overlap,
                     seamSpans: spans,
                     barRGB: blackAppearance.barRGB,
                     cornerRGB: blackAppearance.cornerRGB,
-                    barColors: blackAppearance.barColors,
-                    cornerColors: blackAppearance.cornerColors,
                     barSignature: blackAppearance.barSignature,
                     cornerSignature: blackAppearance.cornerSignature,
                     colorSpace: targetCS,
@@ -2364,7 +2778,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 appliedHex = "#000000"
                 appliedOpacity = 1.0
                 appliedSeamRawOpacity = 0.0
-                swatchColor = oledBlack
+                swatchRGB = blackAppearance.primaryRGB
                 isTransparentSwatch = false
                 summary = "\(ownerName) · #000000 · \(glyphPolarity.label)"
             } else {
@@ -2374,8 +2788,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     seamSpans: spans,
                     barRGB: sampled.barRGB,
                     cornerRGB: sampled.cornerRGB,
-                    barColors: sampled.barColors,
-                    cornerColors: sampled.cornerColors,
                     barSignature: sampled.barSignature,
                     cornerSignature: sampled.cornerSignature,
                     colorSpace: targetCS,
@@ -2391,7 +2803,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 )
                 appliedHex = sampled.appliedHex
                 appliedOpacity = barOpacity
-                swatchColor = sampled.primaryColor
+                swatchRGB = sampled.primaryRGB
                 isTransparentSwatch = false
                 summary = "\(ownerName) · \(appliedHex) · \(glyphPolarity.label)"
             }

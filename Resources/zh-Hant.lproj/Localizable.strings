@@ -21,9 +21,9 @@
 /* Sync engines */
 "syncEngine.label" = "同步引擎";
 "syncEngine.scrollBurst.short" = "智慧突發";
-"syncEngine.scrollBurst.help" = "捲動或點擊時以 30fps 回應，不會顯示 macOS 螢幕錄製指示器。";
-"syncEngine.realtimeStream.short" = "60fps 串流";
-"syncEngine.realtimeStream.notice" = "使用 60fps 串流時，macOS 會顯示系統螢幕錄製指示器。";
+"syncEngine.scrollBurst.help" = "閒置零擷取、僅於畫面變化時回應，不會顯示 macOS 螢幕錄製指示器。";
+"syncEngine.realtimeStream.short" = "即時串流";
+"syncEngine.realtimeStream.notice" = "24fps 連續串流（超低延遲）。開啟時 macOS 選單列會顯示紫色螢幕錄製指示器。";
 
 /* Contrast policies */
 "contrastPolicy.adaptiveContrast" = "保留色彩";

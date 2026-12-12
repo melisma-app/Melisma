@@ -1,5 +1,7 @@
 import AppKit
 import CoreGraphics
+import CoreMedia
+import CoreVideo
 import ScreenCaptureKit
 import os
 
@@ -136,11 +138,19 @@ struct TopWindowCandidate {
     let windowID: CGWindowID
     let ownerPID: pid_t
     let ownerName: String
+    let windowTitle: String
     let cgBounds: CGRect
+}
+
+struct VisibleWindowSegment: Hashable, Sendable {
+    let windowID: CGWindowID
+    let x0Bucket: Int
+    let x1Bucket: Int
 }
 
 struct DisplayWindowSnapshot {
     let topWindows: [TopWindowCandidate]
+    let topVisibleSegments: [VisibleWindowSegment]
     let bottomWindows: [TopWindowCandidate]
     let missionControlActive: Bool
     let overlayBlocksCapture: Bool
@@ -179,204 +189,88 @@ struct CanvasColorAnchor: Equatable, Sendable {
     }
 }
 
-struct SampledAppearance {
-    /// 64 evenly spaced stops (0...1) raw RGB channels for temporal EMA blending.
-    let barRGB: [SIMD3<Double>]
-    let cornerRGB: [SIMD3<Double>]
+struct SampledAppearance: Sendable {
     /// 64 evenly spaced stops (0...1) with Stage-2 calm smoothing and polarity-aware
     /// hue-preserving contrast protection (or Stage-2 unclamped stops when contrast guard is disabled).
-    let barColors: [CGColor]
+    let barRGB: [SIMD3<Float>]
     /// 64 evenly spaced Stage-1 localized contour stops for exact seam & under-corner continuity.
-    let cornerColors: [CGColor]
+    let cornerRGB: [SIMD3<Float>]
     /// Quantized (>> 1) 64-stop signatures for O(1) render-state diffing.
     let barSignature: [UInt32]
     let cornerSignature: [UInt32]
-    let primaryColor: CGColor
+    let primaryRGB: SIMD3<Float>
     let averageLuminance: CGFloat
     let primaryHex: String
     let appliedHex: String
     let debugSummary: String
+    /// Continuous 0..1 uniformity factor (1.0 = flat solid header, 0.0 = multi-tone/Split View)
+    /// so transitions between solid chrome and colorful scrolling banners melt smoothly without popping.
+    let solidStrength: Double
 
-    static func meanLuminance(of stops: [SIMD3<Double>], fallback: CGFloat) -> Double {
+    var isUniformSolid: Bool { solidStrength >= 0.99 }
+
+    func makePrimaryCGColor(in colorSpace: CGColorSpace) -> CGColor {
+        CGColor(
+            colorSpace: colorSpace,
+            components: [CGFloat(primaryRGB.x), CGFloat(primaryRGB.y), CGFloat(primaryRGB.z), 1.0]
+        ) ?? CGColor(gray: CGFloat(max(0, min(1, averageLuminance))), alpha: 1.0)
+    }
+
+    func maxRGBDelta(to other: SampledAppearance) -> Double {
+        guard barRGB.count == other.barRGB.count,
+              cornerRGB.count == other.cornerRGB.count,
+              !barRGB.isEmpty
+        else {
+            return 1.0
+        }
+        var maxDelta: Float = 0.0
+        for i in 0..<barRGB.count {
+            let db = barRGB[i] - other.barRGB[i]
+            let dc = cornerRGB[i] - other.cornerRGB[i]
+            maxDelta = max(
+                maxDelta,
+                max(abs(db.x), max(abs(db.y), abs(db.z))),
+                max(abs(dc.x), max(abs(dc.y), abs(dc.z)))
+            )
+        }
+        return Double(maxDelta)
+    }
+
+    static func meanLuminance(of stops: [SIMD3<Float>], fallback: CGFloat) -> Double {
         guard !stops.isEmpty else { return Double(fallback) }
         var sum = 0.0
         for rgb in stops {
-            sum += 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z
+            sum += 0.2126 * Double(rgb.x) + 0.7152 * Double(rgb.y) + 0.0722 * Double(rgb.z)
         }
         return sum / Double(stops.count)
     }
 
-    /// Returns corner backing colors unified toward `barColors` as `seamRawOpacity` approaches 0,
-    /// eliminating the bright-triangle step below a contrast-dimmed menu bar.
-    func cornerProfile(
-        seamRawOpacity: CGFloat,
-        colorSpace: CGColorSpace
-    ) -> (rgb: [SIMD3<Double>], colors: [CGColor], signature: [UInt32]) {
-        if seamRawOpacity >= 0.995 {
-            return (cornerRGB, cornerColors, cornerSignature)
-        }
-        if seamRawOpacity <= 0.005 || barRGB.count != cornerRGB.count || barRGB.isEmpty {
-            return (barRGB, barColors, barSignature)
-        }
-        let w = Double(max(0.0, min(1.0, seamRawOpacity)))
-        let invW = 1.0 - w
-        var rgbOut: [SIMD3<Double>] = []
-        var colors: [CGColor] = []
-        var sig: [UInt32] = []
-        rgbOut.reserveCapacity(barRGB.count)
-        colors.reserveCapacity(barRGB.count)
-        sig.reserveCapacity(barRGB.count)
-        for i in 0..<barRGB.count {
-            let b = barRGB[i]
-            let c = cornerRGB[i]
-            let r = max(0.0, min(1.0, b.x * invW + c.x * w))
-            let g = max(0.0, min(1.0, b.y * invW + c.y * w))
-            let bl = max(0.0, min(1.0, b.z * invW + c.z * w))
-            guard let cg = CGColor(
-                colorSpace: colorSpace,
-                components: [CGFloat(r), CGFloat(g), CGFloat(bl), 1.0]
-            ) else {
-                return (barRGB, barColors, barSignature)
-            }
-            rgbOut.append(SIMD3<Double>(r, g, bl))
-            colors.append(cg)
-            sig.append(ColorSampler.quantizedRGBKey(r: r, g: g, b: bl))
-        }
-        return (rgbOut, colors, sig)
-    }
-
-    func blended(
-        toward target: SampledAppearance,
-        factor: Double,
-        colorSpace: CGColorSpace
-    ) -> SampledAppearance {
-        let count = barRGB.count
-        guard factor < 1.0,
-              count > 0,
-              count == target.barRGB.count,
-              count == cornerRGB.count,
-              count == target.cornerRGB.count
-        else {
-            return target
-        }
-
-        let f = max(0.0, min(1.0, factor))
-        let oneMinusF = 1.0 - f
-        let snapThreshold = 1.5 / 255.0
-
-        var nextBarRGB: [SIMD3<Double>] = []
-        var nextCornerRGB: [SIMD3<Double>] = []
-        nextBarRGB.reserveCapacity(count)
-        nextCornerRGB.reserveCapacity(count)
-
-        var maxDiff = 0.0
-        for i in 0..<count {
-            let pb = barRGB[i]
-            let tb = target.barRGB[i]
-            let cb = SIMD3<Double>(
-                max(0.0, min(1.0, pb.x * oneMinusF + tb.x * f)),
-                max(0.0, min(1.0, pb.y * oneMinusF + tb.y * f)),
-                max(0.0, min(1.0, pb.z * oneMinusF + tb.z * f))
-            )
-
-            let pc = cornerRGB[i]
-            let tc = target.cornerRGB[i]
-            let cc = SIMD3<Double>(
-                max(0.0, min(1.0, pc.x * oneMinusF + tc.x * f)),
-                max(0.0, min(1.0, pc.y * oneMinusF + tc.y * f)),
-                max(0.0, min(1.0, pc.z * oneMinusF + tc.z * f))
-            )
-
-            maxDiff = max(
-                maxDiff,
-                abs(tb.x - cb.x), abs(tb.y - cb.y), abs(tb.z - cb.z),
-                abs(tc.x - cc.x), abs(tc.y - cc.y), abs(tc.z - cc.z)
-            )
-            nextBarRGB.append(cb)
-            nextCornerRGB.append(cc)
-        }
-
-        if maxDiff <= snapThreshold {
-            return target
-        }
-
-        var nextBarColors: [CGColor] = []
-        var nextCornerColors: [CGColor] = []
-        var nextBarSig: [UInt32] = []
-        var nextCornerSig: [UInt32] = []
-        nextBarColors.reserveCapacity(count)
-        nextCornerColors.reserveCapacity(count)
-        nextBarSig.reserveCapacity(count)
-        nextCornerSig.reserveCapacity(count)
-
-        for i in 0..<count {
-            let cb = nextBarRGB[i]
-            let cc = nextCornerRGB[i]
-            guard
-                let barCG = CGColor(
-                    colorSpace: colorSpace,
-                    components: [CGFloat(cb.x), CGFloat(cb.y), CGFloat(cb.z), 1.0]
-                ),
-                let cornerCG = CGColor(
-                    colorSpace: colorSpace,
-                    components: [CGFloat(cc.x), CGFloat(cc.y), CGFloat(cc.z), 1.0]
-                )
-            else {
-                return target
-            }
-            nextBarColors.append(barCG)
-            nextCornerColors.append(cornerCG)
-            nextBarSig.append(ColorSampler.quantizedRGBKey(r: cb.x, g: cb.y, b: cb.z))
-            nextCornerSig.append(ColorSampler.quantizedRGBKey(r: cc.x, g: cc.y, b: cc.z))
-        }
-
-        return SampledAppearance(
-            barRGB: nextBarRGB,
-            cornerRGB: nextCornerRGB,
-            barColors: nextBarColors,
-            cornerColors: nextCornerColors,
-            barSignature: nextBarSig,
-            cornerSignature: nextCornerSig,
-            primaryColor: target.primaryColor,
-            averageLuminance: target.averageLuminance,
-            primaryHex: target.primaryHex,
-            appliedHex: target.appliedHex,
-            debugSummary: target.debugSummary
-        )
-    }
-
     static func solid(
-        cgColor: CGColor,
+        rgb: SIMD3<Float>,
         luminance: CGFloat,
         hex: String,
         appliedHex: String? = nil,
-        debugSummary: String = "64-stop solid"
+        debugSummary: String = "64-stop solid",
+        solidStrength: Double = 1.0
     ) -> SampledAppearance {
         let count = ColorSampler.profileStopCount
-        let sig = ColorSampler.quantizedColorKey(cgColor)
-        let rgb: SIMD3<Double>
-        if let comps = cgColor.components, !comps.isEmpty {
-            if comps.count >= 3 {
-                rgb = SIMD3<Double>(Double(comps[0]), Double(comps[1]), Double(comps[2]))
-            } else {
-                let g = Double(comps[0])
-                rgb = SIMD3<Double>(g, g, g)
-            }
-        } else {
-            rgb = .zero
-        }
+        let clamped = SIMD3<Float>(
+            max(0, min(1, rgb.x)),
+            max(0, min(1, rgb.y)),
+            max(0, min(1, rgb.z))
+        )
+        let sig = ColorSampler.quantizedRGBKey(clamped)
         return SampledAppearance(
-            barRGB: Array(repeating: rgb, count: count),
-            cornerRGB: Array(repeating: rgb, count: count),
-            barColors: Array(repeating: cgColor, count: count),
-            cornerColors: Array(repeating: cgColor, count: count),
+            barRGB: Array(repeating: clamped, count: count),
+            cornerRGB: Array(repeating: clamped, count: count),
             barSignature: Array(repeating: sig, count: count),
             cornerSignature: Array(repeating: sig, count: count),
-            primaryColor: cgColor,
+            primaryRGB: clamped,
             averageLuminance: luminance,
             primaryHex: hex,
             appliedHex: appliedHex ?? hex,
-            debugSummary: debugSummary
+            debugSummary: debugSummary,
+            solidStrength: solidStrength
         )
     }
 }
@@ -411,13 +305,92 @@ enum WindowInspector {
         return resolved
     }
 
-    static func snapshot(on geom: ScreenGeometry) -> DisplayWindowSnapshot {
-        guard let rawList = CGWindowListCopyWindowInfo(
+    static func fetchRawWindowList() -> [[String: Any]]? {
+        CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
-        ) as? [[String: Any]] else {
+        ) as? [[String: Any]]
+    }
+
+    private static func filterOccludedWindows(
+        _ candidates: [TopWindowCandidate],
+        screenMinX: CGFloat,
+        screenWidth: CGFloat
+    ) -> (windows: [TopWindowCandidate], segments: [VisibleWindowSegment]) {
+        guard !candidates.isEmpty, screenWidth > 0 else { return ([], []) }
+
+        var covered: [ClosedRange<CGFloat>] = []
+        var visibleWindows: [TopWindowCandidate] = []
+        var visibleSegments: [VisibleWindowSegment] = []
+        visibleWindows.reserveCapacity(candidates.count)
+
+        for win in candidates {
+            let x0 = max(0, win.cgBounds.minX - screenMinX)
+            let x1 = min(screenWidth, win.cgBounds.maxX - screenMinX)
+            guard x1 - x0 >= 8.0 else { continue }
+
+            // Subtract already-covered frontmost horizontal intervals from [x0, x1].
+            var remaining: [ClosedRange<CGFloat>] = [x0...x1]
+            for cov in covered {
+                var next: [ClosedRange<CGFloat>] = []
+                for seg in remaining {
+                    if cov.upperBound <= seg.lowerBound || cov.lowerBound >= seg.upperBound {
+                        next.append(seg)
+                    } else {
+                        if cov.lowerBound > seg.lowerBound {
+                            next.append(seg.lowerBound...cov.lowerBound)
+                        }
+                        if cov.upperBound < seg.upperBound {
+                            next.append(cov.upperBound...seg.upperBound)
+                        }
+                    }
+                }
+                remaining = next
+                if remaining.isEmpty { break }
+            }
+
+            let meaningful = remaining.filter { ($0.upperBound - $0.lowerBound) >= 8.0 }
+            guard !meaningful.isEmpty else { continue }
+
+            visibleWindows.append(win)
+            for seg in meaningful {
+                visibleSegments.append(
+                    VisibleWindowSegment(
+                        windowID: win.windowID,
+                        x0Bucket: Int(round(seg.lowerBound / 8.0)),
+                        x1Bucket: Int(round(seg.upperBound / 8.0))
+                    )
+                )
+            }
+
+            // Insert and merge [x0, x1] into sorted `covered` intervals.
+            covered.append(x0...x1)
+            covered.sort { $0.lowerBound < $1.lowerBound }
+            var merged: [ClosedRange<CGFloat>] = [covered[0]]
+            for interval in covered.dropFirst() {
+                let last = merged[merged.count - 1]
+                if interval.lowerBound <= last.upperBound + 2.0 {
+                    merged[merged.count - 1] = last.lowerBound...max(last.upperBound, interval.upperBound)
+                } else {
+                    merged.append(interval)
+                }
+            }
+            covered = merged
+        }
+
+        visibleSegments.sort {
+            if $0.x0Bucket != $1.x0Bucket { return $0.x0Bucket < $1.x0Bucket }
+            if $0.x1Bucket != $1.x1Bucket { return $0.x1Bucket < $1.x1Bucket }
+            return $0.windowID < $1.windowID
+        }
+        return (visibleWindows, visibleSegments)
+    }
+
+    static func snapshot(on geom: ScreenGeometry, rawList providedRawList: [[String: Any]]? = nil) -> DisplayWindowSnapshot {
+        guard let rawList = providedRawList ?? fetchRawWindowList() else {
             return DisplayWindowSnapshot(
                 topWindows: [],
+                topVisibleSegments: [],
                 bottomWindows: [],
                 missionControlActive: false,
                 overlayBlocksCapture: false,
@@ -500,10 +473,12 @@ enum WindowInspector {
             let inter = bounds.intersection(geom.cgFrame)
             guard !inter.isNull, inter.width >= min(bounds.width * 0.5, 200) else { continue }
 
+            let windowTitle = (info[kCGWindowName as String] as? String) ?? ""
             let candidate = TopWindowCandidate(
                 windowID: winID,
                 ownerPID: pid,
                 ownerName: ownerName.isEmpty ? "App" : ownerName,
+                windowTitle: windowTitle,
                 cgBounds: bounds
             )
 
@@ -518,9 +493,21 @@ enum WindowInspector {
             }
         }
 
+        let visibleTop = filterOccludedWindows(
+            topResults,
+            screenMinX: geom.cgFrame.minX,
+            screenWidth: geom.cgFrame.width
+        )
+        let visibleBottom = filterOccludedWindows(
+            bottomResults,
+            screenMinX: geom.cgFrame.minX,
+            screenWidth: geom.cgFrame.width
+        )
+
         return DisplayWindowSnapshot(
-            topWindows: topResults,
-            bottomWindows: bottomResults,
+            topWindows: visibleTop.windows,
+            topVisibleSegments: visibleTop.segments,
+            bottomWindows: visibleBottom.windows,
             missionControlActive: missionControlActive,
             overlayBlocksCapture: overlayBlocksCapture,
             activeSystemOverlayPIDs: activeSystemOverlayPIDs
@@ -565,9 +552,97 @@ actor ColorSampler {
     private struct CachedFilter {
         let filter: SCContentFilter
         let excludedPIDs: Set<pid_t>
+        let attemptedPIDs: Set<pid_t>
+        let refreshedAt: TimeInterval
     }
 
     private var filterCache: [CGDirectDisplayID: CachedFilter] = [:]
+
+    /// Reusable per-frame scratch buffers owned exclusively by this actor (zero locks, zero per-frame heap churn).
+    /// `LiveColorStream` owns its own private `AnalysisScratch` strictly on `streamQueue`.
+    struct AnalysisScratch {
+        // analyzePixelBuffer per-column buffers
+        var rowWeights: [Float] = []
+        var colR: [Float] = []
+        var colG: [Float] = []
+        var colB: [Float] = []
+        var colValid: [Bool] = []
+        var colOwner: [Int] = []
+        var colIsInterior: [Bool] = []
+        var leftValid: [Int] = []
+        var rightValid: [Int] = []
+
+        // analyzePixelBuffer 64-stop buffers
+        var binR: [Float] = []
+        var binG: [Float] = []
+        var binB: [Float] = []
+        var sortedScratch: [Float] = []
+        var binLumas: [Float] = []
+        var stage1R: [Float] = []
+        var stage1G: [Float] = []
+        var stage1B: [Float] = []
+        var stage2R: [Float] = []
+        var stage2G: [Float] = []
+        var stage2B: [Float] = []
+        var gaussianKernel: [Float] = []
+
+        // analyzeWallpaperBand scratch
+        var colLumas: [Double] = []
+
+        // analyzeCanvasBuffer scratch
+        var pR: [Double] = []
+        var pG: [Double] = []
+        var pB: [Double] = []
+        var pValid: [Bool] = []
+        var flatW: [Double] = []
+        var canvasColOwner: [Int] = []
+        var colAnchorR: [Double] = []
+        var colAnchorG: [Double] = []
+        var colAnchorB: [Double] = []
+        var colAssigned: [Bool] = []
+        var histW: [Double] = []
+        var histRawW: [Double] = []
+        var histR: [Double] = []
+        var histG: [Double] = []
+        var histB: [Double] = []
+        var touchedBins: [Int] = []
+        var localR: [Double] = []
+        var localG: [Double] = []
+        var localB: [Double] = []
+        var smoothDoubleOut: [Double] = []
+        var gaussianKernelDouble: [Double] = []
+        var colBins: [Int: (w: Double, r: Double, g: Double, b: Double)] = [:]
+
+        init() {}
+
+        static func resize<T>(_ array: inout [T], to count: Int, filling value: T) {
+            if array.count == count {
+                for i in 0..<count { array[i] = value }
+            } else {
+                array.removeAll(keepingCapacity: true)
+                if array.capacity < count {
+                    array.reserveCapacity(count)
+                }
+                for _ in 0..<count { array.append(value) }
+            }
+        }
+
+        static func resizeUninitialized<T>(_ array: inout [T], to count: Int, default value: T) {
+            if array.count < count {
+                if array.capacity < count {
+                    array.reserveCapacity(count)
+                }
+                for _ in array.count..<count { array.append(value) }
+            } else if array.count > count {
+                array.removeLast(array.count - count)
+            }
+        }
+    }
+
+    private var analysisScratch = AnalysisScratch()
+    /// Kept separate from `analysisScratch` so `withUnsafeBufferPointer` never overlaps `&analysisScratch`.
+    private var fallbackDrawBuf: [UInt8] = []
+    private var canvasDownsampleBuf: [UInt8] = []
 
     func invalidateFilters() {
         filterCache.removeAll()
@@ -577,8 +652,16 @@ actor ColorSampler {
         for displayID: CGDirectDisplayID,
         activeOverlayPIDs: Set<pid_t>
     ) async throws -> SCContentFilter? {
-        if let cached = filterCache[displayID], activeOverlayPIDs.isSubset(of: cached.excludedPIDs) {
-            return cached.filter
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cached = filterCache[displayID] {
+            if activeOverlayPIDs.isSubset(of: cached.excludedPIDs) {
+                return cached.filter
+            }
+            // Prevent XPC overlay processes absent from SCShareableContent.applications from
+            // busting the filter cache and waking replayd/WindowServer on every single capture.
+            if activeOverlayPIDs.isSubset(of: cached.attemptedPIDs) && (now - cached.refreshedAt < 30.0) {
+                return cached.filter
+            }
         }
         // Use onScreenWindowsOnly: false so idle HUD daemons (ControlCenter, NotificationCenter,
         // OSDUIHelper, TextInputSwitcher, Spotlight) are excluded even before their first HUD appears.
@@ -602,7 +685,12 @@ actor ColorSampler {
             exceptingWindows: []
         )
         let excludedPIDs = Set(excludedApps.map(\.processID))
-        filterCache[displayID] = CachedFilter(filter: filter, excludedPIDs: excludedPIDs)
+        filterCache[displayID] = CachedFilter(
+            filter: filter,
+            excludedPIDs: excludedPIDs,
+            attemptedPIDs: excludedPIDs.union(activeOverlayPIDs),
+            refreshedAt: now
+        )
 
         #if DEBUG
         let diagLines = excludedApps
@@ -613,6 +701,40 @@ actor ColorSampler {
         #endif
 
         return filter
+    }
+
+    private func capturePixelBuffer(
+        displayID: CGDirectDisplayID,
+        configuration: SCStreamConfiguration,
+        activeOverlayPIDs: Set<pid_t> = []
+    ) async -> CVPixelBuffer? {
+        do {
+            guard let filter = try await getOrBuildFilter(for: displayID, activeOverlayPIDs: activeOverlayPIDs) else {
+                return nil
+            }
+            do {
+                let sampleBuffer = try await SCScreenshotManager.captureSampleBuffer(
+                    contentFilter: filter,
+                    configuration: configuration
+                )
+                guard CMSampleBufferIsValid(sampleBuffer) else { return nil }
+                return CMSampleBufferGetImageBuffer(sampleBuffer)
+            } catch {
+                filterCache.removeValue(forKey: displayID)
+                guard let freshFilter = try await getOrBuildFilter(for: displayID, activeOverlayPIDs: activeOverlayPIDs) else {
+                    return nil
+                }
+                let sampleBuffer = try await SCScreenshotManager.captureSampleBuffer(
+                    contentFilter: freshFilter,
+                    configuration: configuration
+                )
+                guard CMSampleBufferIsValid(sampleBuffer) else { return nil }
+                return CMSampleBufferGetImageBuffer(sampleBuffer)
+            }
+        } catch {
+            filterCache.removeValue(forKey: displayID)
+            return nil
+        }
     }
 
     private func captureImage(
@@ -645,13 +767,165 @@ actor ColorSampler {
         }
     }
 
+    /// Zero-copy `SCScreenshotManager.captureSampleBuffer` path locking `CVPixelBuffer` directly
+    /// (zero `CGImage`, zero `CGContext.draw`, zero intermediate RGBA allocation), with automatic
+    /// fallback to `captureImage` + `CGContext.draw` into reusable `fallbackDrawBuf`.
+    private func withCapturedBuffer<Result>(
+        displayID: CGDirectDisplayID,
+        configuration: SCStreamConfiguration,
+        targetColorSpace: CGColorSpace,
+        activeOverlayPIDs: Set<pid_t> = [],
+        _ body: (
+            _ baseAddress: UnsafePointer<UInt8>,
+            _ bytesPerRow: Int,
+            _ width: Int,
+            _ height: Int,
+            _ isBGRA: Bool,
+            _ colorSpaceTag: String,
+            _ scratch: inout AnalysisScratch
+        ) -> Result?
+    ) async -> Result? {
+        let dstCS = (targetColorSpace.name as String?) ?? "icc"
+        if let pb = await capturePixelBuffer(
+            displayID: displayID,
+            configuration: configuration,
+            activeOverlayPIDs: activeOverlayPIDs
+        ) {
+            let fmt = CVPixelBufferGetPixelFormatType(pb)
+            if fmt == kCVPixelFormatType_32BGRA || fmt == kCVPixelFormatType_32RGBA {
+                let isBGRA = (fmt == kCVPixelFormatType_32BGRA)
+                CVPixelBufferLockBaseAddress(pb, .readOnly)
+                defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+                if let rawAddr = CVPixelBufferGetBaseAddress(pb) {
+                    let w = CVPixelBufferGetWidth(pb)
+                    let h = CVPixelBufferGetHeight(pb)
+                    let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
+                    if w >= 1, h >= 1, bytesPerRow >= w * 4 {
+                        let base = rawAddr.assumingMemoryBound(to: UInt8.self)
+                        return body(base, bytesPerRow, w, h, isBGRA, "pb=\(dstCS)", &analysisScratch)
+                    }
+                }
+            }
+        }
+
+        guard let cgImage = await captureImage(
+            displayID: displayID,
+            configuration: configuration,
+            activeOverlayPIDs: activeOverlayPIDs
+        ) else {
+            return nil
+        }
+        let w = cgImage.width
+        let h = cgImage.height
+        guard w >= 1, h >= 1 else { return nil }
+
+        let bytesPerRow = w * 4
+        let requiredBytes = bytesPerRow * h
+        AnalysisScratch.resize(&fallbackDrawBuf, to: requiredBytes, filling: 0)
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+
+        let drawn: Bool = fallbackDrawBuf.withUnsafeMutableBytes { rawBuf in
+            guard let basePtr = rawBuf.baseAddress,
+                  let ctx = CGContext(
+                      data: basePtr,
+                      width: w,
+                      height: h,
+                      bitsPerComponent: 8,
+                      bytesPerRow: bytesPerRow,
+                      space: targetColorSpace,
+                      bitmapInfo: bitmapInfo
+                  )
+            else {
+                return false
+            }
+            ctx.interpolationQuality = .none
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+            return true
+        }
+        guard drawn else { return nil }
+
+        let srcCS = (cgImage.colorSpace?.name as String?) ?? "icc"
+        return fallbackDrawBuf.withUnsafeBufferPointer { ptr -> Result? in
+            guard let base = ptr.baseAddress else { return nil }
+            return body(base, bytesPerRow, w, h, false, "src=\(srcCS) dst=\(dstCS)", &analysisScratch)
+        }
+    }
+
     struct WallpaperLuminanceSample: Sendable {
         let mean: CGFloat
         let p85: CGFloat
     }
 
-    /// Lightweight one-shot wallpaper luminance sample inside the menu bar strip (`y = 4 .. menuBarHeight - 4`)
-    /// returning both overall mean (for secondary-display polarity) and column p85 (for localized bright-spot bleed).
+    struct UnifiedSampleResult: Sendable {
+        let appearance: SampledAppearance?
+        let canvasAnchor: CanvasColorAnchor?
+        let wallpaperLuminance: WallpaperLuminanceSample?
+    }
+
+    /// Computes overall mean and column-p85 luminance from an RGBA8888 or BGRA8888 sub-band.
+    private static func analyzeWallpaperBand(
+        baseAddress: UnsafePointer<UInt8>,
+        bytesPerRow: Int,
+        width w: Int,
+        rowStart: Int,
+        rowEnd: Int,
+        isBGRA: Bool,
+        scratch: inout AnalysisScratch
+    ) -> WallpaperLuminanceSample? {
+        guard w >= 1, rowEnd > rowStart else { return nil }
+        let rOff = isBGRA ? 2 : 0
+        let gOff = 1
+        let bOff = isBGRA ? 0 : 2
+        let aOff = 3
+
+        let targetCols = min(w, 64)
+        let rowCount = rowEnd - rowStart
+        let targetRows = min(rowCount, 6)
+
+        var lumaSum = 0.0
+        var count = 0
+        scratch.colLumas.removeAll(keepingCapacity: true)
+        if scratch.colLumas.capacity < targetCols {
+            scratch.colLumas.reserveCapacity(targetCols)
+        }
+
+        for cx in 0..<targetCols {
+            let x = (targetCols == w)
+                ? cx
+                : min(w - 1, Int((Double(cx) + 0.5) * Double(w) / Double(targetCols)))
+            var colSum = 0.0
+            var colCount = 0
+            for ry in 0..<targetRows {
+                let y = (targetRows == rowCount)
+                    ? (rowStart + ry)
+                    : min(rowEnd - 1, rowStart + Int((Double(ry) + 0.5) * Double(rowCount) / Double(targetRows)))
+                let idx = y * bytesPerRow + x * 4
+                let a = baseAddress[idx + aOff]
+                guard a > 0 else { continue }
+                let r = Double(baseAddress[idx + rOff]) / 255.0
+                let g = Double(baseAddress[idx + gOff]) / 255.0
+                let b = Double(baseAddress[idx + bOff]) / 255.0
+                let l = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                lumaSum += l
+                count += 1
+                colSum += l
+                colCount += 1
+            }
+            if colCount > 0 {
+                scratch.colLumas.append(colSum / Double(colCount))
+            }
+        }
+        guard count > 0, !scratch.colLumas.isEmpty else { return nil }
+        scratch.colLumas.sort()
+        let p85Idx = min(scratch.colLumas.count - 1, max(0, Int(Double(scratch.colLumas.count - 1) * 0.85)))
+        return WallpaperLuminanceSample(
+            mean: CGFloat(lumaSum / Double(count)),
+            p85: CGFloat(scratch.colLumas[p85Idx])
+        )
+    }
+
+    /// Lightweight one-shot wallpaper luminance sample inside the menu bar strip (`y = 4 .. menuBarHeight - 4`),
+    /// used only as fallback when no top window is present on the display.
     func sampleMenuBarWallpaperLuminance(
         displayID: CGDirectDisplayID,
         screenCGFrame: CGRect,
@@ -667,68 +941,28 @@ actor ColorSampler {
         config.sourceRect = CGRect(x: 0, y: stripY, width: screenCGFrame.width, height: stripHeight)
         config.width = 64
         config.height = 6
+        config.scalesToFit = true
+        config.preservesAspectRatio = false
         config.showsCursor = false
         config.capturesAudio = false
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.colorSpaceName = targetColorSpace.name ?? CGColorSpace.displayP3
 
-        guard let cgImage = await captureImage(displayID: displayID, configuration: config) else {
-            return nil
+        return await withCapturedBuffer(
+            displayID: displayID,
+            configuration: config,
+            targetColorSpace: targetColorSpace
+        ) { base, bytesPerRow, w, h, isBGRA, _, scratch in
+            Self.analyzeWallpaperBand(
+                baseAddress: base,
+                bytesPerRow: bytesPerRow,
+                width: w,
+                rowStart: 0,
+                rowEnd: h,
+                isBGRA: isBGRA,
+                scratch: &scratch
+            )
         }
-
-        let w = cgImage.width
-        let h = cgImage.height
-        guard w >= 1, h >= 1 else { return nil }
-
-        let bytesPerRow = w * 4
-        var buffer = [UInt8](repeating: 0, count: bytesPerRow * h)
-        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-
-        guard let ctx = CGContext(
-            data: &buffer,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: bytesPerRow,
-            space: targetColorSpace,
-            bitmapInfo: bitmapInfo
-        ) else {
-            return nil
-        }
-        ctx.interpolationQuality = .none
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
-
-        var lumaSum = 0.0
-        var count = 0
-        var colLumas: [Double] = []
-        colLumas.reserveCapacity(w)
-        for x in 0..<w {
-            var colSum = 0.0
-            var colCount = 0
-            for y in 0..<h {
-                let idx = y * bytesPerRow + x * 4
-                let a = buffer[idx + 3]
-                guard a > 0 else { continue }
-                let r = Double(buffer[idx]) / 255.0
-                let g = Double(buffer[idx + 1]) / 255.0
-                let b = Double(buffer[idx + 2]) / 255.0
-                let l = 0.2126 * r + 0.7152 * g + 0.0722 * b
-                lumaSum += l
-                count += 1
-                colSum += l
-                colCount += 1
-            }
-            if colCount > 0 {
-                colLumas.append(colSum / Double(colCount))
-            }
-        }
-        guard count > 0, !colLumas.isEmpty else { return nil }
-        colLumas.sort()
-        let p85Idx = min(colLumas.count - 1, max(0, Int(Double(colLumas.count - 1) * 0.85)))
-        return WallpaperLuminanceSample(
-            mean: CGFloat(lumaSum / Double(count)),
-            p85: CGFloat(colLumas[p85Idx])
-        )
     }
 
     /// Captures a lightweight low-resolution (`64×40`) snapshot of the active window canvas below
@@ -775,29 +1009,34 @@ actor ColorSampler {
         config.sourceRect = CGRect(x: unionMinX, y: canvasTopY, width: canvasWidth, height: canvasHeight)
         config.width = 64
         config.height = 40
+        config.scalesToFit = true
+        config.preservesAspectRatio = false
         config.showsCursor = false
         config.capturesAudio = false
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.colorSpaceName = targetColorSpace.name ?? CGColorSpace.displayP3
 
-        guard let cgImage = await captureImage(
-            displayID: displayID,
-            configuration: config,
-            activeOverlayPIDs: activeOverlayPIDs
-        ) else {
-            return nil
-        }
-
         let winStartFrac = max(0, min(1, unionMinX / screenCGFrame.width))
         let winEndFrac = max(winStartFrac, min(1, unionMaxX / screenCGFrame.width))
 
-        return Self.extractCanvasAnchor(
-            from: cgImage,
-            xStartFrac: winStartFrac,
-            xEndFrac: winEndFrac,
-            windowFracs: windowFracs,
-            colorSpace: targetColorSpace
-        )
+        return await withCapturedBuffer(
+            displayID: displayID,
+            configuration: config,
+            targetColorSpace: targetColorSpace,
+            activeOverlayPIDs: activeOverlayPIDs
+        ) { base, bytesPerRow, w, h, isBGRA, _, scratch in
+            Self.analyzeCanvasBuffer(
+                baseAddress: base,
+                bytesPerRow: bytesPerRow,
+                width: w,
+                height: h,
+                isBGRA: isBGRA,
+                xStartFrac: winStartFrac,
+                xEndFrac: winEndFrac,
+                windowFracs: windowFracs,
+                scratch: &scratch
+            )
+        }
     }
 
     static func extractCanvasAnchor(
@@ -858,6 +1097,31 @@ actor ColorSampler {
         xEndFrac: CGFloat,
         windowFracs: [ClosedRange<CGFloat>] = []
     ) -> CanvasColorAnchor? {
+        var scratch = AnalysisScratch()
+        return analyzeCanvasBuffer(
+            baseAddress: baseAddress,
+            bytesPerRow: bytesPerRow,
+            width: w,
+            height: h,
+            isBGRA: isBGRA,
+            xStartFrac: xStartFrac,
+            xEndFrac: xEndFrac,
+            windowFracs: windowFracs,
+            scratch: &scratch
+        )
+    }
+
+    static func analyzeCanvasBuffer(
+        baseAddress: UnsafePointer<UInt8>,
+        bytesPerRow: Int,
+        width w: Int,
+        height h: Int,
+        isBGRA: Bool,
+        xStartFrac: CGFloat,
+        xEndFrac: CGFloat,
+        windowFracs: [ClosedRange<CGFloat>] = [],
+        scratch: inout AnalysisScratch
+    ) -> CanvasColorAnchor? {
         guard w >= 8, h >= 6, bytesPerRow >= w * 4 else { return nil }
 
         let rOff = isBGRA ? 2 : 0
@@ -866,10 +1130,10 @@ actor ColorSampler {
         let aOff = 3
 
         let pixelCount = w * h
-        var pR = [Double](repeating: 0, count: pixelCount)
-        var pG = [Double](repeating: 0, count: pixelCount)
-        var pB = [Double](repeating: 0, count: pixelCount)
-        var pValid = [Bool](repeating: false, count: pixelCount)
+        AnalysisScratch.resize(&scratch.pR, to: pixelCount, filling: 0)
+        AnalysisScratch.resize(&scratch.pG, to: pixelCount, filling: 0)
+        AnalysisScratch.resize(&scratch.pB, to: pixelCount, filling: 0)
+        AnalysisScratch.resize(&scratch.pValid, to: pixelCount, filling: false)
 
         for y in 0..<h {
             let rowBase = y * bytesPerRow
@@ -877,17 +1141,17 @@ actor ColorSampler {
             for x in 0..<w {
                 let idx = rowBase + x * 4
                 if baseAddress[idx + aOff] >= 220 {
-                    pR[outRow + x] = Double(baseAddress[idx + rOff]) / 255.0
-                    pG[outRow + x] = Double(baseAddress[idx + gOff]) / 255.0
-                    pB[outRow + x] = Double(baseAddress[idx + bOff]) / 255.0
-                    pValid[outRow + x] = true
+                    scratch.pR[outRow + x] = Double(baseAddress[idx + rOff]) / 255.0
+                    scratch.pG[outRow + x] = Double(baseAddress[idx + gOff]) / 255.0
+                    scratch.pB[outRow + x] = Double(baseAddress[idx + bOff]) / 255.0
+                    scratch.pValid[outRow + x] = true
                 }
             }
         }
 
         // Per-pixel flatness weight combining 1-step and 2-step 4-neighbor RGB gradients.
         // Solid UI canvas scores ~1.0; smooth photo gradients drop quickly; textured media drops near 0.
-        var flatW = [Double](repeating: 0, count: pixelCount)
+        AnalysisScratch.resize(&scratch.flatW, to: pixelCount, filling: 0)
         for y in 0..<h {
             let yU1 = max(0, y - 1)
             let yD1 = min(h - 1, y + 1)
@@ -895,8 +1159,8 @@ actor ColorSampler {
             let yD2 = min(h - 1, y + 2)
             for x in 0..<w {
                 let i = y * w + x
-                guard pValid[i] else { continue }
-                let r = pR[i], g = pG[i], b = pB[i]
+                guard scratch.pValid[i] else { continue }
+                let r = scratch.pR[i], g = scratch.pG[i], b = scratch.pB[i]
                 let xL1 = max(0, x - 1)
                 let xR1 = min(w - 1, x + 1)
                 let xL2 = max(0, x - 2)
@@ -905,13 +1169,13 @@ actor ColorSampler {
                 @inline(__always)
                 func diff(_ nx: Int, _ ny: Int) -> Double {
                     let ni = ny * w + nx
-                    return abs(r - pR[ni]) + abs(g - pG[ni]) + abs(b - pB[ni])
+                    return abs(r - scratch.pR[ni]) + abs(g - scratch.pG[ni]) + abs(b - scratch.pB[ni])
                 }
 
                 let grad1 = (diff(xL1, y) + diff(xR1, y) + diff(x, yU1) + diff(x, yD1)) * 0.25
                 let grad2 = (diff(xL2, y) + diff(xR2, y) + diff(x, yU2) + diff(x, yD2)) * 0.25
                 let grad = 0.65 * grad1 + 0.35 * grad2
-                flatW[i] = exp(-grad * 28.0)
+                scratch.flatW[i] = exp(-grad * 28.0)
             }
         }
 
@@ -923,21 +1187,21 @@ actor ColorSampler {
         // frontmost windows while Split View panes stay strictly isolated.
         var winRanges: [Range<Int>] = []
         if windowFracs.count > 1 {
-            var colOwner = [Int](repeating: -1, count: w)
+            AnalysisScratch.resize(&scratch.canvasColOwner, to: w, filling: -1)
             for (winIdx, wf) in windowFracs.enumerated() {
                 let u0 = max(0.0, min(1.0, (Double(wf.lowerBound) - startFrac) / spanFrac))
                 let u1 = max(u0, min(1.0, (Double(wf.upperBound) - startFrac) / spanFrac))
                 let x0 = max(0, min(w - 1, Int(floor(u0 * Double(w)))))
                 let x1 = max(x0 + 1, min(w, Int(ceil(u1 * Double(w)))))
-                for x in x0..<x1 where colOwner[x] == -1 {
-                    colOwner[x] = winIdx
+                for x in x0..<x1 where scratch.canvasColOwner[x] == -1 {
+                    scratch.canvasColOwner[x] = winIdx
                 }
             }
             var runStart = 0
             while runStart < w {
-                let owner = colOwner[runStart]
+                let owner = scratch.canvasColOwner[runStart]
                 var runEnd = runStart + 1
-                while runEnd < w && colOwner[runEnd] == owner {
+                while runEnd < w && scratch.canvasColOwner[runEnd] == owner {
                     runEnd += 1
                 }
                 if owner >= 0 && runEnd - runStart >= 3 {
@@ -950,20 +1214,26 @@ actor ColorSampler {
             winRanges = [0..<w]
         }
 
-        var colAnchorR = [Double](repeating: 0, count: w)
-        var colAnchorG = [Double](repeating: 0, count: w)
-        var colAnchorB = [Double](repeating: 0, count: w)
-        var colAssigned = [Bool](repeating: false, count: w)
+        AnalysisScratch.resize(&scratch.colAnchorR, to: w, filling: 0)
+        AnalysisScratch.resize(&scratch.colAnchorG, to: w, filling: 0)
+        AnalysisScratch.resize(&scratch.colAnchorB, to: w, filling: 0)
+        AnalysisScratch.resize(&scratch.colAssigned, to: w, filling: false)
 
         let bins = 16
         let binTotal = bins * bins * bins
-        var histW = [Double](repeating: 0, count: binTotal)
-        var histRawW = [Double](repeating: 0, count: binTotal)
-        var histR = [Double](repeating: 0, count: binTotal)
-        var histG = [Double](repeating: 0, count: binTotal)
-        var histB = [Double](repeating: 0, count: binTotal)
-        var touchedBins: [Int] = []
-        touchedBins.reserveCapacity(256)
+        if scratch.histW.count != binTotal {
+            AnalysisScratch.resize(&scratch.histW, to: binTotal, filling: 0)
+            AnalysisScratch.resize(&scratch.histRawW, to: binTotal, filling: 0)
+            AnalysisScratch.resize(&scratch.histR, to: binTotal, filling: 0)
+            AnalysisScratch.resize(&scratch.histG, to: binTotal, filling: 0)
+            AnalysisScratch.resize(&scratch.histB, to: binTotal, filling: 0)
+        }
+        if scratch.touchedBins.capacity < 256 {
+            scratch.touchedBins.reserveCapacity(256)
+        }
+        if scratch.colBins.capacity < 32 {
+            scratch.colBins.reserveCapacity(32)
+        }
 
         var weightedConfSum = 0.0
         var totalRangeCols = 0
@@ -975,14 +1245,14 @@ actor ColorSampler {
         }
 
         for range in winRanges {
-            for b in touchedBins {
-                histW[b] = 0
-                histRawW[b] = 0
-                histR[b] = 0
-                histG[b] = 0
-                histB[b] = 0
+            for b in scratch.touchedBins {
+                scratch.histW[b] = 0
+                scratch.histRawW[b] = 0
+                scratch.histR[b] = 0
+                scratch.histG[b] = 0
+                scratch.histB[b] = 0
             }
-            touchedBins.removeAll(keepingCapacity: true)
+            scratch.touchedBins.removeAll(keepingCapacity: true)
 
             let rx0 = range.lowerBound
             let rx1 = range.upperBound
@@ -997,36 +1267,36 @@ actor ColorSampler {
                 let rowOff = y * w
                 for x in innerX0..<innerX1 {
                     let i = rowOff + x
-                    guard pValid[i] else { continue }
+                    guard scratch.pValid[i] else { continue }
                     validPixels += 1
-                    let fw = flatW[i]
+                    let fw = scratch.flatW[i]
                     guard fw > 0.01 else { continue }
                     // Modest outer-margin tie-breaker so page gutters outvote centered flat posters.
                     let relX = Double(x - rx0) / Double(max(1, rw - 1))
                     let marginBoost = (relX <= 0.18 || relX >= 0.82) ? 1.35 : 1.0
                     let voteW = fw * marginBoost
 
-                    let ri = min(bins - 1, max(0, Int(pR[i] * Double(bins))))
-                    let gi = min(bins - 1, max(0, Int(pG[i] * Double(bins))))
-                    let bi = min(bins - 1, max(0, Int(pB[i] * Double(bins))))
+                    let ri = min(bins - 1, max(0, Int(scratch.pR[i] * Double(bins))))
+                    let gi = min(bins - 1, max(0, Int(scratch.pG[i] * Double(bins))))
+                    let bi = min(bins - 1, max(0, Int(scratch.pB[i] * Double(bins))))
                     let binIdx = (ri << 8) | (gi << 4) | bi
-                    if histW[binIdx] == 0 {
-                        touchedBins.append(binIdx)
+                    if scratch.histW[binIdx] == 0 {
+                        scratch.touchedBins.append(binIdx)
                     }
-                    histW[binIdx] += voteW
-                    histRawW[binIdx] += fw
-                    histR[binIdx] += pR[i] * voteW
-                    histG[binIdx] += pG[i] * voteW
-                    histB[binIdx] += pB[i] * voteW
+                    scratch.histW[binIdx] += voteW
+                    scratch.histRawW[binIdx] += fw
+                    scratch.histR[binIdx] += scratch.pR[i] * voteW
+                    scratch.histG[binIdx] += scratch.pG[i] * voteW
+                    scratch.histB[binIdx] += scratch.pB[i] * voteW
                 }
             }
 
-            guard validPixels > 0, !touchedBins.isEmpty else { continue }
+            guard validPixels > 0, !scratch.touchedBins.isEmpty else { continue }
 
             // Find the winning 3×3×3 bin neighborhood to avoid quantization boundary splits.
-            var bestCenter = touchedBins[0]
+            var bestCenter = scratch.touchedBins[0]
             var bestScore = -1.0
-            for center in touchedBins {
+            for center in scratch.touchedBins {
                 let cr = (center >> 8) & 0xF
                 let cg = (center >> 4) & 0xF
                 let cb = center & 0xF
@@ -1036,7 +1306,7 @@ actor ColorSampler {
                     for dg in max(0, cg - 1)...min(bins - 1, cg + 1) {
                         let rgShift = rShift | (dg << 4)
                         for db in max(0, cb - 1)...min(bins - 1, cb + 1) {
-                            score += histW[rgShift | db]
+                            score += scratch.histW[rgShift | db]
                         }
                     }
                 }
@@ -1060,11 +1330,11 @@ actor ColorSampler {
                     let rgShift = rShift | (dg << 4)
                     for db in max(0, cb - 1)...min(bins - 1, cb + 1) {
                         let idx = rgShift | db
-                        clusterW += histW[idx]
-                        clusterRawW += histRawW[idx]
-                        clusterR += histR[idx]
-                        clusterG += histG[idx]
-                        clusterB += histB[idx]
+                        clusterW += scratch.histW[idx]
+                        clusterRawW += scratch.histRawW[idx]
+                        clusterR += scratch.histR[idx]
+                        clusterG += scratch.histG[idx]
+                        clusterB += scratch.histB[idx]
                     }
                 }
             }
@@ -1081,15 +1351,12 @@ actor ColorSampler {
             totalRangeCols += rw
 
             // Column-aware local flat mode preserves vertically persistent sidebars (Finder, VSCode, Slack).
-            var localR = [Double](repeating: globalMode.x, count: rw)
-            var localG = [Double](repeating: globalMode.y, count: rw)
-            var localB = [Double](repeating: globalMode.z, count: rw)
-
-            var colBins: [Int: (w: Double, r: Double, g: Double, b: Double)] = [:]
-            colBins.reserveCapacity(32)
+            AnalysisScratch.resize(&scratch.localR, to: rw, filling: globalMode.x)
+            AnalysisScratch.resize(&scratch.localG, to: rw, filling: globalMode.y)
+            AnalysisScratch.resize(&scratch.localB, to: rw, filling: globalMode.z)
 
             for x in rx0..<rx1 {
-                colBins.removeAll(keepingCapacity: true)
+                scratch.colBins.removeAll(keepingCapacity: true)
                 let cx0 = max(rx0, x - 1)
                 let cx1 = min(rx1 - 1, x + 1)
                 var colValid = 0
@@ -1097,30 +1364,30 @@ actor ColorSampler {
                     let rowOff = y * w
                     for cx in cx0...cx1 {
                         let i = rowOff + cx
-                        guard pValid[i] else { continue }
+                        guard scratch.pValid[i] else { continue }
                         colValid += 1
-                        let fw = flatW[i]
+                        let fw = scratch.flatW[i]
                         guard fw > 0.02 else { continue }
-                        let ri = min(bins - 1, max(0, Int(pR[i] * Double(bins))))
-                        let gi = min(bins - 1, max(0, Int(pG[i] * Double(bins))))
-                        let bi = min(bins - 1, max(0, Int(pB[i] * Double(bins))))
+                        let ri = min(bins - 1, max(0, Int(scratch.pR[i] * Double(bins))))
+                        let gi = min(bins - 1, max(0, Int(scratch.pG[i] * Double(bins))))
+                        let bi = min(bins - 1, max(0, Int(scratch.pB[i] * Double(bins))))
                         let key = (ri << 8) | (gi << 4) | bi
-                        if var existing = colBins[key] {
+                        if var existing = scratch.colBins[key] {
                             existing.w += fw
-                            existing.r += pR[i] * fw
-                            existing.g += pG[i] * fw
-                            existing.b += pB[i] * fw
-                            colBins[key] = existing
+                            existing.r += scratch.pR[i] * fw
+                            existing.g += scratch.pG[i] * fw
+                            existing.b += scratch.pB[i] * fw
+                            scratch.colBins[key] = existing
                         } else {
-                            colBins[key] = (fw, pR[i] * fw, pG[i] * fw, pB[i] * fw)
+                            scratch.colBins[key] = (fw, scratch.pR[i] * fw, scratch.pG[i] * fw, scratch.pB[i] * fw)
                         }
                     }
                 }
 
-                guard colValid > 0, !colBins.isEmpty else { continue }
+                guard colValid > 0, !scratch.colBins.isEmpty else { continue }
                 var bestKey = 0
                 var bestColScore = -1.0
-                for (key, entry) in colBins {
+                for (key, entry) in scratch.colBins {
                     if entry.w > bestColScore {
                         bestColScore = entry.w
                         bestKey = key
@@ -1130,7 +1397,7 @@ actor ColorSampler {
                 let kg = (bestKey >> 4) & 0xF
                 let kb = bestKey & 0xF
                 var cW = 0.0, cR = 0.0, cG = 0.0, cB = 0.0
-                for (key, entry) in colBins {
+                for (key, entry) in scratch.colBins {
                     let dr = abs(((key >> 8) & 0xF) - kr)
                     let dg = abs(((key >> 4) & 0xF) - kg)
                     let db = abs((key & 0xF) - kb)
@@ -1148,46 +1415,60 @@ actor ColorSampler {
                     let colTrust = smoothstep(0.28, 0.58, colFlatCov)
                     let blended = globalMode * (1.0 - colTrust) + colMode * colTrust
                     let idx = x - rx0
-                    localR[idx] = blended.x
-                    localG[idx] = blended.y
-                    localB[idx] = blended.z
+                    scratch.localR[idx] = blended.x
+                    scratch.localG[idx] = blended.y
+                    scratch.localB[idx] = blended.z
                 }
             }
 
             // Smooth within this window span only (zero bleed across Split View seam).
-            let smoothR = gaussianSmooth(localR, sigma: 1.6)
-            let smoothG = gaussianSmooth(localG, sigma: 1.6)
-            let smoothB = gaussianSmooth(localB, sigma: 1.6)
+            gaussianSmoothDouble(scratch.localR, into: &scratch.smoothDoubleOut, kernel: &scratch.gaussianKernelDouble, sigma: 1.6)
+            for offset in 0..<rw {
+                scratch.colAnchorR[rx0 + offset] = scratch.smoothDoubleOut[offset]
+            }
+            gaussianSmoothDouble(scratch.localG, into: &scratch.smoothDoubleOut, kernel: &scratch.gaussianKernelDouble, sigma: 1.6)
+            for offset in 0..<rw {
+                scratch.colAnchorG[rx0 + offset] = scratch.smoothDoubleOut[offset]
+            }
+            gaussianSmoothDouble(scratch.localB, into: &scratch.smoothDoubleOut, kernel: &scratch.gaussianKernelDouble, sigma: 1.6)
             for offset in 0..<rw {
                 let x = rx0 + offset
-                colAnchorR[x] = smoothR[offset]
-                colAnchorG[x] = smoothG[offset]
-                colAnchorB[x] = smoothB[offset]
-                colAssigned[x] = true
+                scratch.colAnchorB[x] = scratch.smoothDoubleOut[offset]
+                scratch.colAssigned[x] = true
             }
         }
+
+        // Reset histogram bins touched in the final range so the next call starts clean.
+        for b in scratch.touchedBins {
+            scratch.histW[b] = 0
+            scratch.histRawW[b] = 0
+            scratch.histR[b] = 0
+            scratch.histG[b] = 0
+            scratch.histB[b] = 0
+        }
+        scratch.touchedBins.removeAll(keepingCapacity: true)
 
         guard totalRangeCols > 0 else { return nil }
 
         // Fill any unassigned gap columns by nearest-neighbor clamp.
         var lastValid = -1
         for x in 0..<w {
-            if colAssigned[x] {
+            if scratch.colAssigned[x] {
                 if lastValid == -1 {
                     for fill in 0..<x {
-                        colAnchorR[fill] = colAnchorR[x]
-                        colAnchorG[fill] = colAnchorG[x]
-                        colAnchorB[fill] = colAnchorB[x]
-                        colAssigned[fill] = true
+                        scratch.colAnchorR[fill] = scratch.colAnchorR[x]
+                        scratch.colAnchorG[fill] = scratch.colAnchorG[x]
+                        scratch.colAnchorB[fill] = scratch.colAnchorB[x]
+                        scratch.colAssigned[fill] = true
                     }
                 } else if x - lastValid > 1 {
                     let mid = (lastValid + x) / 2
                     for fill in (lastValid + 1)..<x {
                         let src = (fill <= mid) ? lastValid : x
-                        colAnchorR[fill] = colAnchorR[src]
-                        colAnchorG[fill] = colAnchorG[src]
-                        colAnchorB[fill] = colAnchorB[src]
-                        colAssigned[fill] = true
+                        scratch.colAnchorR[fill] = scratch.colAnchorR[src]
+                        scratch.colAnchorG[fill] = scratch.colAnchorG[src]
+                        scratch.colAnchorB[fill] = scratch.colAnchorB[src]
+                        scratch.colAssigned[fill] = true
                     }
                 }
                 lastValid = x
@@ -1196,9 +1477,9 @@ actor ColorSampler {
         guard lastValid >= 0 else { return nil }
         if lastValid < w - 1 {
             for fill in (lastValid + 1)..<w {
-                colAnchorR[fill] = colAnchorR[lastValid]
-                colAnchorG[fill] = colAnchorG[lastValid]
-                colAnchorB[fill] = colAnchorB[lastValid]
+                scratch.colAnchorR[fill] = scratch.colAnchorR[lastValid]
+                scratch.colAnchorG[fill] = scratch.colAnchorG[lastValid]
+                scratch.colAnchorB[fill] = scratch.colAnchorB[lastValid]
             }
         }
 
@@ -1212,9 +1493,9 @@ actor ColorSampler {
             let x0 = max(0, min(w - 1, Int(floor(px))))
             let x1 = max(0, min(w - 1, x0 + 1))
             let frac = px - Double(x0)
-            let r = colAnchorR[x0] * (1.0 - frac) + colAnchorR[x1] * frac
-            let g = colAnchorG[x0] * (1.0 - frac) + colAnchorG[x1] * frac
-            let b = colAnchorB[x0] * (1.0 - frac) + colAnchorB[x1] * frac
+            let r = scratch.colAnchorR[x0] * (1.0 - frac) + scratch.colAnchorR[x1] * frac
+            let g = scratch.colAnchorG[x0] * (1.0 - frac) + scratch.colAnchorG[x1] * frac
+            let b = scratch.colAnchorB[x0] * (1.0 - frac) + scratch.colAnchorB[x1] * frac
             stops.append(SIMD3<Double>(
                 max(0.0, min(1.0, r)),
                 max(0.0, min(1.0, g)),
@@ -1271,12 +1552,20 @@ actor ColorSampler {
 
         var gain = 1.0
         let eps = 1e-6
-        for d in [desiredChroma.x, desiredChroma.y, desiredChroma.z] {
-            if d > eps {
-                gain = min(gain, (1.0 - targetLuma) / d)
-            } else if d < -eps {
-                gain = min(gain, targetLuma / (-d))
-            }
+        if desiredChroma.x > eps {
+            gain = min(gain, (1.0 - targetLuma) / desiredChroma.x)
+        } else if desiredChroma.x < -eps {
+            gain = min(gain, targetLuma / (-desiredChroma.x))
+        }
+        if desiredChroma.y > eps {
+            gain = min(gain, (1.0 - targetLuma) / desiredChroma.y)
+        } else if desiredChroma.y < -eps {
+            gain = min(gain, targetLuma / (-desiredChroma.y))
+        }
+        if desiredChroma.z > eps {
+            gain = min(gain, (1.0 - targetLuma) / desiredChroma.z)
+        } else if desiredChroma.z < -eps {
+            gain = min(gain, targetLuma / (-desiredChroma.z))
         }
         gain = max(0.0, gain)
 
@@ -1287,28 +1576,35 @@ actor ColorSampler {
         )
     }
 
-    /// Captures the composited top-edge band (`2.0pt .. 8.0pt` inside the active top window(s),
-    /// strictly below the 1pt specular rim with gentle vertical anticipation above toolbar
-    /// controls) in the display's native color space and computes a 64-stop Gaussian contour profile.
-    /// Supports both single windows and side-by-side Split View / tiled window layouts in one capture.
-    func sampleCompositedTopAppearance(
+    /// Single-shot unified capture that extracts up to three signals from ONE `SCScreenshotManager.captureImage`
+    /// call (paying the macOS `replayd`/`tccd`/`ControlCenter`/`MenuBarAgent` IPC cost only once):
+    /// 1) Optional menu-bar wallpaper luminance (`y = 4 .. menuBarHeight - 4`),
+    /// 2) Optional dominant window canvas anchor (`y = winMinY + 8 .. min(winMaxY, +720pt)`),
+    /// 3) 64-stop two-stage Gaussian top-edge contour (`y = winMinY + 2 .. winMinY + 8`) fused immediately
+    ///    with the freshly extracted (or existing) canvas anchor.
+    func sampleUnified(
         displayID: CGDirectDisplayID,
         screenCGFrame: CGRect,
+        menuBarHeight: CGFloat,
         windowBoundsListCG: [CGRect],
         targetColorSpace: CGColorSpace,
-        backingScale: CGFloat,
         activeOverlayPIDs: Set<pid_t> = [],
         glyphPolarity: MenuBarGlyphPolarity = .lightText,
         applyContrastGuard: Bool = true,
         horizontalSpread: Double = TuningParameters.defaults.horizontalSpread,
         brightnessCap: Double = TuningParameters.defaults.brightnessCap,
-        canvasAnchor: CanvasColorAnchor? = nil,
-        canvasAnchorStrength: Double = TuningParameters.defaults.canvasAnchor
-    ) async -> SampledAppearance? {
-        guard screenCGFrame.width > 0, !windowBoundsListCG.isEmpty else { return nil }
+        existingCanvasAnchor: CanvasColorAnchor? = nil,
+        canvasAnchorStrength: Double = TuningParameters.defaults.canvasAnchor,
+        includeCanvasAnchor: Bool = false,
+        includeWallpaper: Bool = false,
+        isWindowSwitch: Bool = false
+    ) async -> UnifiedSampleResult? {
+        guard screenCGFrame.width > 0, screenCGFrame.height > 0, !windowBoundsListCG.isEmpty else { return nil }
 
         var unionMinX = CGFloat.greatestFiniteMagnitude
         var unionMaxX: CGFloat = -CGFloat.greatestFiniteMagnitude
+        var unionMinY = CGFloat.greatestFiniteMagnitude
+        var unionMaxY: CGFloat = -CGFloat.greatestFiniteMagnitude
         var windowFracs: [ClosedRange<CGFloat>] = []
         windowFracs.reserveCapacity(windowBoundsListCG.count)
 
@@ -1316,8 +1612,12 @@ actor ColorSampler {
             let localMinX = max(0, bounds.minX - screenCGFrame.minX)
             let localMaxX = min(screenCGFrame.width, bounds.maxX - screenCGFrame.minX)
             guard localMaxX - localMinX >= 40 else { continue }
+            let localMinY = max(0, bounds.minY - screenCGFrame.minY)
+            let localMaxY = min(screenCGFrame.height, bounds.maxY - screenCGFrame.minY)
             unionMinX = min(unionMinX, localMinX)
             unionMaxX = max(unionMaxX, localMaxX)
+            unionMinY = min(unionMinY, localMinY)
+            unionMaxY = max(unionMaxY, localMaxY)
             let f0 = max(0, min(1, localMinX / screenCGFrame.width))
             let f1 = max(f0, min(1, localMaxX / screenCGFrame.width))
             windowFracs.append(f0...f1)
@@ -1331,44 +1631,216 @@ actor ColorSampler {
         let stripHeightPt: CGFloat = 6.0
         guard stripY + stripHeightPt <= screenCGFrame.height else { return nil }
 
-        let config = SCStreamConfiguration()
-        config.sourceRect = CGRect(x: unionMinX, y: stripY, width: stripWidthPt, height: stripHeightPt)
-        config.width = max(64, Int(min(ceil(stripWidthPt), 384)))
-        config.height = 8
-        config.showsCursor = false
-        config.capturesAudio = false
-        config.pixelFormat = kCVPixelFormatType_32BGRA
-        if let csName = targetColorSpace.name {
-            config.colorSpaceName = csName
-        } else {
-            config.colorSpaceName = CGColorSpace.displayP3
-        }
-
-        guard let cgImage = await captureImage(
-            displayID: displayID,
-            configuration: config,
-            activeOverlayPIDs: activeOverlayPIDs
-        ) else {
-            return nil
-        }
+        let wantWallpaper = includeWallpaper && menuBarHeight >= 10 && (menuBarHeight - 4.0) <= stripY
+        let canvasTopY = stripY + stripHeightPt
+        let maxCanvasBottomY = min(screenCGFrame.height, min(unionMaxY, canvasTopY + 420.0))
+        let wantCanvas = includeCanvasAnchor && canvasAnchorStrength > 0.001 && (maxCanvasBottomY - canvasTopY >= 24.0)
 
         let winStartFrac = max(0, min(1, unionMinX / screenCGFrame.width))
         let winEndFrac = max(winStartFrac, min(1, unionMaxX / screenCGFrame.width))
 
-        return Self.extractAppearance(
-            from: cgImage,
-            stripStartFrac: winStartFrac,
-            stripEndFrac: winEndFrac,
-            stripWidthPt: stripWidthPt,
-            windowFracs: windowFracs,
-            colorSpace: targetColorSpace,
-            glyphPolarity: glyphPolarity,
-            applyContrastGuard: applyContrastGuard,
-            horizontalSpread: horizontalSpread,
-            brightnessCap: brightnessCap,
-            canvasAnchor: canvasAnchor,
-            canvasAnchorStrength: canvasAnchorStrength
-        )
+        // Fast path: lightweight top-strip-only capture when neither wallpaper nor canvas refresh is needed.
+        // SCScreenshotManager always preserves sourceRect aspect ratio (top-left aligned),
+        // so pick width up to 512px and match height cleanly to avoid empty padding rows.
+        if !wantWallpaper && !wantCanvas {
+            let fastW = max(64, Int(min(ceil(stripWidthPt), 512)))
+            let fastH = max(2, min(8, Int(ceil(stripHeightPt * Double(fastW) / Double(stripWidthPt)))))
+            let config = SCStreamConfiguration()
+            config.sourceRect = CGRect(x: unionMinX, y: stripY, width: stripWidthPt, height: stripHeightPt)
+            config.width = fastW
+            config.height = fastH
+            config.showsCursor = false
+            config.capturesAudio = false
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.colorSpaceName = targetColorSpace.name ?? CGColorSpace.displayP3
+
+            return await withCapturedBuffer(
+                displayID: displayID,
+                configuration: config,
+                targetColorSpace: targetColorSpace,
+                activeOverlayPIDs: activeOverlayPIDs
+            ) { base, bytesPerRow, w, h, isBGRA, csTag, scratch in
+                let appearance = Self.analyzePixelBuffer(
+                    baseAddress: base,
+                    bytesPerRow: bytesPerRow,
+                    width: w,
+                    height: h,
+                    isBGRA: isBGRA,
+                    stripWidthPt: stripWidthPt,
+                    xStartFrac: winStartFrac,
+                    xEndFrac: winEndFrac,
+                    windowFracs: windowFracs,
+                    colorSpace: targetColorSpace,
+                    colorSpaceTag: csTag,
+                    glyphPolarity: glyphPolarity,
+                    applyContrastGuard: applyContrastGuard,
+                    horizontalSpread: horizontalSpread,
+                    brightnessCap: brightnessCap,
+                    canvasAnchor: existingCanvasAnchor,
+                    canvasAnchorStrength: canvasAnchorStrength,
+                    scratch: &scratch
+                )
+                return UnifiedSampleResult(appearance: appearance, canvasAnchor: nil, wallpaperLuminance: nil)
+            }
+        }
+
+        // Unified single-shot capture path: crop wallpaper + 6pt top strip + canvas from one CVPixelBuffer.
+        // IMPORTANT: SCScreenshotManager ALWAYS scales uniformly preserving sourceRect's
+        // aspect ratio (top-left aligned inside width × height). Request exact aspect-matched dimensions
+        // at ~0.50 px/pt (<= 1024px wide) so:
+        //  1) Zero transparent padding rows exist inside the returned buffer,
+        //  2) The 6pt top edge gets 3 exact crisp rows with zero vertical offset or toolbar bleed,
+        //  3) Horizontal color contour stays sharp (~756px wide on 14" Retina).
+        let capX: CGFloat = wantWallpaper ? 0.0 : unionMinX
+        let capW: CGFloat = wantWallpaper ? screenCGFrame.width : stripWidthPt
+        let capMinY: CGFloat = wantWallpaper ? 4.0 : stripY
+        let capMaxY: CGFloat = wantCanvas ? maxCanvasBottomY : (stripY + stripHeightPt)
+        let capH = capMaxY - capMinY
+        guard capW >= 80, capH >= stripHeightPt else { return nil }
+
+        let desiredScale = min(0.50, 1024.0 / Double(capW))
+        let targetWidth = max(128, Int(round(Double(capW) * desiredScale)))
+        let targetHeight = max(4, Int(round(Double(capH) * desiredScale)))
+
+        let config = SCStreamConfiguration()
+        config.sourceRect = CGRect(x: capX, y: capMinY, width: capW, height: capH)
+        config.width = targetWidth
+        config.height = targetHeight
+        config.showsCursor = false
+        config.capturesAudio = false
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.colorSpaceName = targetColorSpace.name ?? CGColorSpace.displayP3
+
+        return await withCapturedBuffer(
+            displayID: displayID,
+            configuration: config,
+            targetColorSpace: targetColorSpace,
+            activeOverlayPIDs: activeOverlayPIDs
+        ) { base, bytesPerRow, w, h, isBGRA, csTag, scratch in
+            guard w >= 16, h >= 2 else { return nil }
+
+            // Compute actual uniform scale in case ScreenCaptureKit rounded output dimensions.
+            let actualScale = min(Double(w) / Double(capW), Double(h) / Double(capH))
+            let renderedW = max(16, min(w, Int(round(Double(capW) * actualScale))))
+            let renderedH = max(2, min(h, Int(round(Double(capH) * actualScale))))
+
+            let winCol0: Int
+            let winCol1: Int
+            if wantWallpaper {
+                let c0 = max(0, min(renderedW - 16, Int(floor(Double(unionMinX - capX) * actualScale))))
+                let c1 = max(c0 + 16, min(renderedW, Int(ceil(Double(unionMaxX - capX) * actualScale))))
+                winCol0 = c0
+                winCol1 = c1
+            } else {
+                winCol0 = 0
+                winCol1 = renderedW
+            }
+            let winW = winCol1 - winCol0
+
+            // 1) Optional menu-bar wallpaper luminance (`y = 4 .. menuBarHeight - 4`).
+            var wallpaperSample: WallpaperLuminanceSample? = nil
+            if wantWallpaper {
+                let wallEndPt = max(2.0, (menuBarHeight - 4.0) - capMinY)
+                let wallRowEnd = max(1, min(renderedH, Int(floor(Double(wallEndPt) * actualScale))))
+                wallpaperSample = Self.analyzeWallpaperBand(
+                    baseAddress: base,
+                    bytesPerRow: bytesPerRow,
+                    width: renderedW,
+                    rowStart: 0,
+                    rowEnd: wallRowEnd,
+                    isBGRA: isBGRA,
+                    scratch: &scratch
+                )
+            }
+
+            // 2) Compute exact top-strip rows (`y = stripY .. stripY + 6pt`) using actualScale.
+            let stripStartPt = max(0.0, Double(stripY - capMinY))
+            let stripEndPt = min(Double(capH), stripStartPt + Double(stripHeightPt))
+            let stripRow0: Int
+            if wantWallpaper {
+                stripRow0 = max(0, min(renderedH - 2, Int(ceil(stripStartPt * actualScale))))
+            } else {
+                stripRow0 = 0
+            }
+            let stripRow1 = max(stripRow0 + 2, min(renderedH, Int(round(stripEndPt * actualScale))))
+            let stripRows = stripRow1 - stripRow0
+
+            // 3) Optional canvas anchor downsampled via strided 64×40 read from the rendered region.
+            var resolvedAnchor: CanvasColorAnchor? = nil
+            if wantCanvas {
+                let canvasRow0 = min(renderedH - 1, stripRow1)
+                let canvasRows = renderedH - canvasRow0
+                if canvasRows >= 6 && winW >= 8 {
+                    let cw = min(64, winW)
+                    let ch = min(40, canvasRows)
+                    AnalysisScratch.resizeUninitialized(&self.canvasDownsampleBuf, to: cw * ch * 4, default: 0)
+                    for cy in 0..<ch {
+                        let sy = min(renderedH - 1, canvasRow0 + Int((Double(cy) + 0.5) * Double(canvasRows) / Double(ch)))
+                        let srcRow = sy * bytesPerRow
+                        let dstRow = cy * cw * 4
+                        for cx in 0..<cw {
+                            let sx = min(winCol1 - 1, winCol0 + Int((Double(cx) + 0.5) * Double(winW) / Double(cw)))
+                            let sIdx = srcRow + sx * 4
+                            let dIdx = dstRow + cx * 4
+                            self.canvasDownsampleBuf[dIdx] = base[sIdx]
+                            self.canvasDownsampleBuf[dIdx + 1] = base[sIdx + 1]
+                            self.canvasDownsampleBuf[dIdx + 2] = base[sIdx + 2]
+                            self.canvasDownsampleBuf[dIdx + 3] = base[sIdx + 3]
+                        }
+                    }
+                    let freshAnchor = self.canvasDownsampleBuf.withUnsafeBufferPointer { cPtr -> CanvasColorAnchor? in
+                        guard let cBase = cPtr.baseAddress else { return nil }
+                        return Self.analyzeCanvasBuffer(
+                            baseAddress: cBase,
+                            bytesPerRow: cw * 4,
+                            width: cw,
+                            height: ch,
+                            isBGRA: isBGRA,
+                            xStartFrac: winStartFrac,
+                            xEndFrac: winEndFrac,
+                            windowFracs: windowFracs,
+                            scratch: &scratch
+                        )
+                    }
+                    if let freshAnchor {
+                        if let prev = existingCanvasAnchor, !isWindowSwitch {
+                            resolvedAnchor = prev.blended(toward: freshAnchor, alpha: 0.35)
+                        } else {
+                            resolvedAnchor = freshAnchor
+                        }
+                    }
+                }
+            }
+
+            // 4) Extract 64-stop top-edge contour directly from the buffer slice using the fresh anchor.
+            let effectiveAnchor = resolvedAnchor ?? existingCanvasAnchor
+            let appearance = Self.analyzePixelBuffer(
+                baseAddress: base.advanced(by: stripRow0 * bytesPerRow + winCol0 * 4),
+                bytesPerRow: bytesPerRow,
+                width: winW,
+                height: stripRows,
+                isBGRA: isBGRA,
+                stripWidthPt: stripWidthPt,
+                xStartFrac: winStartFrac,
+                xEndFrac: winEndFrac,
+                windowFracs: windowFracs,
+                colorSpace: targetColorSpace,
+                colorSpaceTag: csTag,
+                glyphPolarity: glyphPolarity,
+                applyContrastGuard: applyContrastGuard,
+                horizontalSpread: horizontalSpread,
+                brightnessCap: brightnessCap,
+                canvasAnchor: effectiveAnchor,
+                canvasAnchorStrength: canvasAnchorStrength,
+                scratch: &scratch
+            )
+
+            return UnifiedSampleResult(
+                appearance: appearance,
+                canvasAnchor: resolvedAnchor,
+                wallpaperLuminance: wallpaperSample
+            )
+        }
     }
 
     static func extractAppearance(
@@ -1435,8 +1907,8 @@ actor ColorSampler {
         }
     }
 
-    /// Zero-copy 64-stop two-stage localized horizontal color profile analyzer shared by
-    /// SCScreenshotManager (RGBA) and LiveColorStream (32BGRA).
+    /// Zero-copy, zero-`CGColor` 64-stop two-stage localized horizontal color profile analyzer shared by
+    /// SCScreenshotManager (32BGRA/RGBA) and LiveColorStream (32BGRA).
     static func analyzePixelBuffer(
         baseAddress: UnsafePointer<UInt8>,
         bytesPerRow: Int,
@@ -1456,26 +1928,80 @@ actor ColorSampler {
         canvasAnchor: CanvasColorAnchor? = nil,
         canvasAnchorStrength: Double = TuningParameters.defaults.canvasAnchor
     ) -> SampledAppearance? {
+        var scratch = AnalysisScratch()
+        return analyzePixelBuffer(
+            baseAddress: baseAddress,
+            bytesPerRow: bytesPerRow,
+            width: w,
+            height: h,
+            isBGRA: isBGRA,
+            stripWidthPt: stripWidthPt,
+            xStartFrac: xStartFrac,
+            xEndFrac: xEndFrac,
+            windowFracs: windowFracs,
+            colorSpace: colorSpace,
+            colorSpaceTag: colorSpaceTag,
+            glyphPolarity: glyphPolarity,
+            applyContrastGuard: applyContrastGuard,
+            horizontalSpread: horizontalSpread,
+            brightnessCap: brightnessCap,
+            canvasAnchor: canvasAnchor,
+            canvasAnchorStrength: canvasAnchorStrength,
+            scratch: &scratch
+        )
+    }
+
+    static func analyzePixelBuffer(
+        baseAddress: UnsafePointer<UInt8>,
+        bytesPerRow: Int,
+        width w: Int,
+        height h: Int,
+        isBGRA: Bool,
+        stripWidthPt: CGFloat,
+        xStartFrac: CGFloat,
+        xEndFrac: CGFloat,
+        windowFracs: [ClosedRange<CGFloat>] = [],
+        colorSpace: CGColorSpace,
+        colorSpaceTag: String = "",
+        glyphPolarity: MenuBarGlyphPolarity = .lightText,
+        applyContrastGuard: Bool = true,
+        horizontalSpread: Double = TuningParameters.defaults.horizontalSpread,
+        brightnessCap: Double = TuningParameters.defaults.brightnessCap,
+        canvasAnchor: CanvasColorAnchor? = nil,
+        canvasAnchorStrength: Double = TuningParameters.defaults.canvasAnchor,
+        scratch: inout AnalysisScratch
+    ) -> SampledAppearance? {
+        _ = colorSpace
         guard w >= 16, h >= 2, bytesPerRow >= w * 4 else { return nil }
 
         let rOff = isBGRA ? 2 : 0
         let gOff = 1
         let bOff = isBGRA ? 0 : 2
         let aOff = 3
+        let inv255: Float = 1.0 / 255.0
 
         let pxPerPt = Double(w) / max(1.0, Double(stripWidthPt))
         let rawMargin = max(4, Int(round(20.0 * pxPerPt)))
 
         // Step 1: Per-column top-weighted vertical anticipation average.
         // Top rows near y = 2..4pt carry ~65% weight; lower anticipation rows y = 5..8pt carry ~35%.
-        var colR = [Double](repeating: 0, count: w)
-        var colG = [Double](repeating: 0, count: w)
-        var colB = [Double](repeating: 0, count: w)
-        var colValid = [Bool](repeating: false, count: w)
+        AnalysisScratch.resizeUninitialized(&scratch.colR, to: w, default: 0)
+        AnalysisScratch.resizeUninitialized(&scratch.colG, to: w, default: 0)
+        AnalysisScratch.resizeUninitialized(&scratch.colB, to: w, default: 0)
+        AnalysisScratch.resize(&scratch.colValid, to: w, filling: false)
 
-        let rawRowWeights = (0..<h).map { exp(-Double($0) / Double(max(1, h)) * 1.4) }
-        let rowWeightSum = max(1e-9, rawRowWeights.reduce(0, +))
-        let rowWeights = rawRowWeights.map { $0 / rowWeightSum }
+        AnalysisScratch.resizeUninitialized(&scratch.rowWeights, to: h, default: 0)
+        var rowWeightSum: Float = 0.0
+        let invH: Float = 1.0 / Float(max(1, h))
+        for y in 0..<h {
+            let wy = expf(-Float(y) * invH * 1.4)
+            scratch.rowWeights[y] = wy
+            rowWeightSum += wy
+        }
+        let invRowWeightSum: Float = 1.0 / max(1e-9, rowWeightSum)
+        for y in 0..<h {
+            scratch.rowWeights[y] *= invRowWeightSum
+        }
 
         let spanFrac = max(0.0001, Double(xEndFrac - xStartFrac))
         let startFrac = Double(xStartFrac)
@@ -1488,58 +2014,59 @@ actor ColorSampler {
             guard xStart < xEnd else { return nil }
 
             for x in xStart..<xEnd {
-                var rAcc = 0.0
-                var gAcc = 0.0
-                var bAcc = 0.0
-                var wAcc = 0.0
+                var rAcc: Float = 0.0
+                var gAcc: Float = 0.0
+                var bAcc: Float = 0.0
+                var wAcc: Float = 0.0
                 for y in 0..<h {
                     let idx = y * bytesPerRow + x * 4
                     if baseAddress[idx + aOff] >= 220 {
-                        let wy = rowWeights[y]
-                        rAcc += (Double(baseAddress[idx + rOff]) / 255.0) * wy
-                        gAcc += (Double(baseAddress[idx + gOff]) / 255.0) * wy
-                        bAcc += (Double(baseAddress[idx + bOff]) / 255.0) * wy
+                        let wy = scratch.rowWeights[y]
+                        rAcc += Float(baseAddress[idx + rOff]) * inv255 * wy
+                        gAcc += Float(baseAddress[idx + gOff]) * inv255 * wy
+                        bAcc += Float(baseAddress[idx + bOff]) * inv255 * wy
                         wAcc += wy
                     }
                 }
                 if wAcc > 0 {
-                    colR[x] = rAcc / wAcc
-                    colG[x] = gAcc / wAcc
-                    colB[x] = bAcc / wAcc
-                    colValid[x] = true
+                    let invW = 1.0 / wAcc
+                    scratch.colR[x] = rAcc * invW
+                    scratch.colG[x] = gAcc * invW
+                    scratch.colB[x] = bAcc * invW
+                    scratch.colValid[x] = true
                 }
             }
 
             var lastValid = -1
             for x in xStart..<xEnd {
-                if colValid[x] {
+                if scratch.colValid[x] {
                     if lastValid == -1 && x > xStart {
                         for fill in xStart..<x {
-                            colR[fill] = colR[x]
-                            colG[fill] = colG[x]
-                            colB[fill] = colB[x]
-                            colValid[fill] = true
+                            scratch.colR[fill] = scratch.colR[x]
+                            scratch.colG[fill] = scratch.colG[x]
+                            scratch.colB[fill] = scratch.colB[x]
+                            scratch.colValid[fill] = true
                         }
                     }
                     lastValid = x
                 } else if lastValid >= 0 {
-                    colR[x] = colR[lastValid]
-                    colG[x] = colG[lastValid]
-                    colB[x] = colB[lastValid]
-                    colValid[x] = true
+                    scratch.colR[x] = scratch.colR[lastValid]
+                    scratch.colG[x] = scratch.colG[lastValid]
+                    scratch.colB[x] = scratch.colB[lastValid]
+                    scratch.colValid[x] = true
                 }
             }
             guard lastValid >= 0 else { return nil }
 
             for x in 0..<xStart {
-                colR[x] = colR[xStart]
-                colG[x] = colG[xStart]
-                colB[x] = colB[xStart]
+                scratch.colR[x] = scratch.colR[xStart]
+                scratch.colG[x] = scratch.colG[xStart]
+                scratch.colB[x] = scratch.colB[xStart]
             }
             for x in xEnd..<w {
-                colR[x] = colR[xEnd - 1]
-                colG[x] = colG[xEnd - 1]
-                colB[x] = colB[xEnd - 1]
+                scratch.colR[x] = scratch.colR[xEnd - 1]
+                scratch.colG[x] = scratch.colG[xEnd - 1]
+                scratch.colB[x] = scratch.colB[xEnd - 1]
             }
         } else {
             // Multi-window Split View / tiled path:
@@ -1567,46 +2094,47 @@ actor ColorSampler {
             }
             guard !localSpans.isEmpty else { return nil }
 
-            var colOwner = [Int](repeating: -1, count: w)
-            var colIsInterior = [Bool](repeating: false, count: w)
+            AnalysisScratch.resize(&scratch.colOwner, to: w, filling: -1)
+            AnalysisScratch.resize(&scratch.colIsInterior, to: w, filling: false)
             for x in 0..<w {
                 for (winIdx, span) in localSpans.enumerated() {
                     if x >= span.pxStart && x < span.pxEnd {
-                        colOwner[x] = winIdx
-                        colIsInterior[x] = (x >= span.innerStart && x < span.innerEnd)
+                        scratch.colOwner[x] = winIdx
+                        scratch.colIsInterior[x] = (x >= span.innerStart && x < span.innerEnd)
                         break
                     }
                 }
             }
 
             // Sample valid interior columns per owning window.
-            for x in 0..<w where colOwner[x] >= 0 && colIsInterior[x] {
-                var rAcc = 0.0
-                var gAcc = 0.0
-                var bAcc = 0.0
-                var wAcc = 0.0
+            for x in 0..<w where scratch.colOwner[x] >= 0 && scratch.colIsInterior[x] {
+                var rAcc: Float = 0.0
+                var gAcc: Float = 0.0
+                var bAcc: Float = 0.0
+                var wAcc: Float = 0.0
                 for y in 0..<h {
                     let idx = y * bytesPerRow + x * 4
                     if baseAddress[idx + aOff] >= 220 {
-                        let wy = rowWeights[y]
-                        rAcc += (Double(baseAddress[idx + rOff]) / 255.0) * wy
-                        gAcc += (Double(baseAddress[idx + gOff]) / 255.0) * wy
-                        bAcc += (Double(baseAddress[idx + bOff]) / 255.0) * wy
+                        let wy = scratch.rowWeights[y]
+                        rAcc += Float(baseAddress[idx + rOff]) * inv255 * wy
+                        gAcc += Float(baseAddress[idx + gOff]) * inv255 * wy
+                        bAcc += Float(baseAddress[idx + bOff]) * inv255 * wy
                         wAcc += wy
                     }
                 }
                 if wAcc > 0 {
-                    colR[x] = rAcc / wAcc
-                    colG[x] = gAcc / wAcc
-                    colB[x] = bAcc / wAcc
-                    colValid[x] = true
+                    let invW = 1.0 / wAcc
+                    scratch.colR[x] = rAcc * invW
+                    scratch.colG[x] = gAcc * invW
+                    scratch.colB[x] = bAcc * invW
+                    scratch.colValid[x] = true
                 }
             }
 
             // Fill each window's corner margins strictly from that same window's interior edge.
             for (winIdx, span) in localSpans.enumerated() {
                 var firstValid = -1
-                for x in span.pxStart..<span.pxEnd where colOwner[x] == winIdx && colValid[x] {
+                for x in span.pxStart..<span.pxEnd where scratch.colOwner[x] == winIdx && scratch.colValid[x] {
                     firstValid = x
                     break
                 }
@@ -1614,68 +2142,69 @@ actor ColorSampler {
 
                 // Fill forward inside the same window
                 var nearest = firstValid
-                for x in span.pxStart..<span.pxEnd where colOwner[x] == winIdx {
-                    if colValid[x] {
+                for x in span.pxStart..<span.pxEnd where scratch.colOwner[x] == winIdx {
+                    if scratch.colValid[x] {
                         nearest = x
                     } else if x < firstValid {
-                        colR[x] = colR[firstValid]
-                        colG[x] = colG[firstValid]
-                        colB[x] = colB[firstValid]
-                        colValid[x] = true
+                        scratch.colR[x] = scratch.colR[firstValid]
+                        scratch.colG[x] = scratch.colG[firstValid]
+                        scratch.colB[x] = scratch.colB[firstValid]
+                        scratch.colValid[x] = true
                     } else {
-                        colR[x] = colR[nearest]
-                        colG[x] = colG[nearest]
-                        colB[x] = colB[nearest]
-                        colValid[x] = true
+                        scratch.colR[x] = scratch.colR[nearest]
+                        scratch.colG[x] = scratch.colG[nearest]
+                        scratch.colB[x] = scratch.colB[nearest]
+                        scratch.colValid[x] = true
                     }
                 }
             }
 
             // Smoothly bridge any inter-window desktop gaps between neighboring valid window edges.
             var anyValid = false
-            for x in 0..<w where colValid[x] {
+            for x in 0..<w where scratch.colValid[x] {
                 anyValid = true
                 break
             }
             guard anyValid else { return nil }
 
-            var leftValid = [Int](repeating: -1, count: w)
-            var rightValid = [Int](repeating: -1, count: w)
+            AnalysisScratch.resize(&scratch.leftValid, to: w, filling: -1)
+            AnalysisScratch.resize(&scratch.rightValid, to: w, filling: -1)
             var seen = -1
             for x in 0..<w {
-                if colValid[x] { seen = x }
-                leftValid[x] = seen
+                if scratch.colValid[x] { seen = x }
+                scratch.leftValid[x] = seen
             }
             seen = -1
             for x in stride(from: w - 1, through: 0, by: -1) {
-                if colValid[x] { seen = x }
-                rightValid[x] = seen
+                if scratch.colValid[x] { seen = x }
+                scratch.rightValid[x] = seen
             }
-            for x in 0..<w where !colValid[x] {
-                let l = leftValid[x]
-                let r = rightValid[x]
+            for x in 0..<w where !scratch.colValid[x] {
+                let l = scratch.leftValid[x]
+                let r = scratch.rightValid[x]
                 if l >= 0 && r >= 0 && r > l {
-                    let t = Double(x - l) / Double(r - l)
-                    colR[x] = colR[l] * (1.0 - t) + colR[r] * t
-                    colG[x] = colG[l] * (1.0 - t) + colG[r] * t
-                    colB[x] = colB[l] * (1.0 - t) + colB[r] * t
+                    let t = Float(x - l) / Float(r - l)
+                    let invT: Float = 1.0 - t
+                    scratch.colR[x] = scratch.colR[l] * invT + scratch.colR[r] * t
+                    scratch.colG[x] = scratch.colG[l] * invT + scratch.colG[r] * t
+                    scratch.colB[x] = scratch.colB[l] * invT + scratch.colB[r] * t
                 } else if l >= 0 {
-                    colR[x] = colR[l]
-                    colG[x] = colG[l]
-                    colB[x] = colB[l]
+                    scratch.colR[x] = scratch.colR[l]
+                    scratch.colG[x] = scratch.colG[l]
+                    scratch.colB[x] = scratch.colB[l]
                 } else if r >= 0 {
-                    colR[x] = colR[r]
-                    colG[x] = colG[r]
-                    colB[x] = colB[r]
+                    scratch.colR[x] = scratch.colR[r]
+                    scratch.colG[x] = scratch.colG[r]
+                    scratch.colB[x] = scratch.colB[r]
                 }
             }
         }
 
         // Step 2: Bin into 64 evenly spaced display-width anchors (0...1).
         let stopCount = profileStopCount
-        var binR = [Double](repeating: 0, count: stopCount)
-        var binG = [Double](repeating: 0, count: stopCount)
-        var binB = [Double](repeating: 0, count: stopCount)
+        AnalysisScratch.resizeUninitialized(&scratch.binR, to: stopCount, default: 0)
+        AnalysisScratch.resizeUninitialized(&scratch.binG, to: stopCount, default: 0)
+        AnalysisScratch.resizeUninitialized(&scratch.binB, to: stopCount, default: 0)
 
         let halfBinPx = max(1, Int(round(Double(w) / Double(stopCount * 2))))
 
@@ -1685,75 +2214,185 @@ actor ColorSampler {
             let centerPx = Int(round(localU * Double(w - 1)))
             let c0 = max(0, centerPx - halfBinPx)
             let c1 = min(w - 1, centerPx + halfBinPx)
-            var sumR = 0.0
-            var sumG = 0.0
-            var sumB = 0.0
-            let cnt = Double(c1 - c0 + 1)
+            var sumR: Float = 0.0
+            var sumG: Float = 0.0
+            var sumB: Float = 0.0
+            let invCnt: Float = 1.0 / Float(c1 - c0 + 1)
             for x in c0...c1 {
-                sumR += colR[x]
-                sumG += colG[x]
-                sumB += colB[x]
+                sumR += scratch.colR[x]
+                sumG += scratch.colG[x]
+                sumB += scratch.colB[x]
             }
-            binR[i] = sumR / cnt
-            binG[i] = sumG / cnt
-            binB[i] = sumB / cnt
+            scratch.binR[i] = sumR * invCnt
+            scratch.binG[i] = sumG * invCnt
+            scratch.binB[i] = sumB * invCnt
         }
 
-        // Step 3: Two-Stage 64-Stop Continuous Gaussian Ambient Contour Profile.
-        let barSigma = TuningParameters.clamp(
-            horizontalSpread,
-            to: TuningParameters.horizontalSpreadRange,
-            fallback: TuningParameters.defaults.horizontalSpread
-        )
-        let seamSigma = max(0.4, barSigma * 0.63)
-
-        // Stage 1 (cornerColors / seamRawLayer): seamSigma (default 1.89 stops at spread=3.0)
-        // so isolated narrow highlights bloom softly and merge with neighbors.
-        let stage1R = gaussianSmooth(binR, sigma: seamSigma)
-        let stage1G = gaussianSmooth(binG, sigma: seamSigma)
-        let stage1B = gaussianSmooth(binB, sigma: seamSigma)
-
-        // Stage 2 (barColors / menuBarLayer): barSigma (default 3.0 stops)
-        // behind menu text/icons before contrast guard.
-        let stage2R = gaussianSmooth(binR, sigma: barSigma)
-        let stage2G = gaussianSmooth(binG, sigma: barSigma)
-        let stage2B = gaussianSmooth(binB, sigma: barSigma)
-
-        let cap = TuningParameters.clamp(
+        let cap = Float(TuningParameters.clamp(
             brightnessCap,
             to: TuningParameters.brightnessCapRange,
             fallback: TuningParameters.defaults.brightnessCap
-        )
-        let knee = max(0.28, cap - 0.12)
+        ))
+        let knee: Float = max(0.28, cap - 0.12)
         let skipCap = (cap >= 0.99)
+        let mistR: Float = 0.84
+        let mistG: Float = 0.84
+        let mistB: Float = 0.86
+        let mistLuma: Float = 0.2126 * mistR + 0.7152 * mistG + 0.0722 * mistB
 
-        // Step 4: Build Stage-1 unclamped cornerColors + Stage-2 polarity-aware
-        // hue-preserving contrast-protected barColors.
-        var barRGB: [SIMD3<Double>] = []
-        var cornerRGB: [SIMD3<Double>] = []
-        var barColors: [CGColor] = []
-        var cornerColors: [CGColor] = []
+        // Continuous Uniform Solid Top-Bar Factor (0..1) for single-window chrome:
+        // Smoothly locks exact solid black/gray/white headers (solidStrength = 1.0) while blending
+        // seamlessly into the 64-stop contour (0.0) when colorful content scrolls into the top edge.
+        @inline(__always)
+        func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+            let t = max(0.0, min(1.0, (x - edge0) / (edge1 - edge0)))
+            return t * t * (3.0 - 2.0 * t)
+        }
+
+        var solidStrength = 0.0
+        var solidRawVec = SIMD3<Float>(0, 0, 0)
+        var solidBarVec = SIMD3<Float>(0, 0, 0)
+
+        if windowFracs.count <= 1 {
+            AnalysisScratch.resizeUninitialized(&scratch.sortedScratch, to: stopCount, default: 0)
+            let mid = stopCount / 2
+
+            for i in 0..<stopCount { scratch.sortedScratch[i] = scratch.binR[i] }
+            scratch.sortedScratch.sort()
+            let medR = max(0.0, min(1.0, (scratch.sortedScratch[mid - 1] + scratch.sortedScratch[mid]) * 0.5))
+
+            for i in 0..<stopCount { scratch.sortedScratch[i] = scratch.binG[i] }
+            scratch.sortedScratch.sort()
+            let medG = max(0.0, min(1.0, (scratch.sortedScratch[mid - 1] + scratch.sortedScratch[mid]) * 0.5))
+
+            for i in 0..<stopCount { scratch.sortedScratch[i] = scratch.binB[i] }
+            scratch.sortedScratch.sort()
+            let medB = max(0.0, min(1.0, (scratch.sortedScratch[mid - 1] + scratch.sortedScratch[mid]) * 0.5))
+
+            AnalysisScratch.resizeUninitialized(&scratch.binLumas, to: stopCount, default: 0)
+            var inliers = 0
+            let inlierRadius: Float = 0.028 // ~7/255 per channel
+            for i in 0..<stopCount {
+                let dr = abs(scratch.binR[i] - medR)
+                let dg = abs(scratch.binG[i] - medG)
+                let db = abs(scratch.binB[i] - medB)
+                if max(dr, max(dg, db)) <= inlierRadius {
+                    inliers += 1
+                }
+                scratch.binLumas[i] = 0.2126 * scratch.binR[i] + 0.7152 * scratch.binG[i] + 0.0722 * scratch.binB[i]
+            }
+            scratch.binLumas.sort()
+            let p05 = Double(scratch.binLumas[min(stopCount - 1, Int(Double(stopCount - 1) * 0.05))])
+            let p95 = Double(scratch.binLumas[min(stopCount - 1, Int(Double(stopCount - 1) * 0.95))])
+            let spread = p95 - p05
+            let inlierRatio = Double(inliers) / Double(stopCount)
+
+            let inlierW = smoothstep(0.72, 0.85, inlierRatio)
+            let spreadW = 1.0 - smoothstep(0.045, 0.085, spread)
+            solidStrength = inlierW * spreadW
+
+            if solidStrength > 0.001 {
+                let rawLuma: Float = 0.2126 * medR + 0.7152 * medG + 0.0722 * medB
+                let sBarR: Float
+                let sBarG: Float
+                let sBarB: Float
+                if !applyContrastGuard {
+                    sBarR = medR; sBarG = medG; sBarB = medB
+                } else {
+                    switch glyphPolarity {
+                    case .lightText:
+                        if !skipCap && rawLuma > cap {
+                            let (dr, dg, db) = Self.dimPreservingChromaFloat(
+                                r: medR, g: medG, b: medB,
+                                luma: rawLuma,
+                                targetLuma: cap
+                            )
+                            sBarR = dr; sBarG = dg; sBarB = db
+                        } else {
+                            sBarR = medR; sBarG = medG; sBarB = medB
+                        }
+                    case .darkText:
+                        if rawLuma < 0.56 {
+                            let targetLuma: Float = max(0.56, 0.62 - (0.62 - rawLuma) * 0.12)
+                            let t: Float = max(0.0, min(1.0, (targetLuma - rawLuma) / max(0.0001, mistLuma - rawLuma)))
+                            sBarR = max(0.0, min(1.0, medR + t * (mistR - medR)))
+                            sBarG = max(0.0, min(1.0, medG + t * (mistG - medG)))
+                            sBarB = max(0.0, min(1.0, medB + t * (mistB - medB)))
+                        } else {
+                            sBarR = medR; sBarG = medG; sBarB = medB
+                        }
+                    }
+                }
+                solidRawVec = SIMD3<Float>(medR, medG, medB)
+                solidBarVec = SIMD3<Float>(sBarR, sBarG, sBarB)
+
+                if solidStrength >= 0.999 {
+                    let rawHex = hexString(r: Double(medR), g: Double(medG), b: Double(medB))
+                    let appliedHex = hexString(r: Double(sBarR), g: Double(sBarG), b: Double(sBarB))
+                    let barSig = quantizedRGBKey(solidBarVec)
+                    let rawSig = quantizedRGBKey(solidRawVec)
+                    let cornerVec = applyContrastGuard ? solidBarVec : solidRawVec
+                    let cornerSig = applyContrastGuard ? barSig : rawSig
+
+                    let debug = String(
+                        format: "solid-lock luma=%.3f spread=%.3f raw=%@ applied=%@",
+                        Double(rawLuma), spread, rawHex, appliedHex
+                    ) + (colorSpaceTag.isEmpty ? "" : " \(colorSpaceTag)")
+
+                    return SampledAppearance(
+                        barRGB: Array(repeating: solidBarVec, count: stopCount),
+                        cornerRGB: Array(repeating: cornerVec, count: stopCount),
+                        barSignature: Array(repeating: barSig, count: stopCount),
+                        cornerSignature: Array(repeating: cornerSig, count: stopCount),
+                        primaryRGB: solidBarVec,
+                        averageLuminance: CGFloat(rawLuma),
+                        primaryHex: rawHex,
+                        appliedHex: appliedHex,
+                        debugSummary: debug,
+                        solidStrength: 1.0
+                    )
+                }
+            }
+        }
+
+        // Step 3: Two-Stage 64-Stop Continuous Gaussian Ambient Contour Profile.
+        let barSigma = Float(TuningParameters.clamp(
+            horizontalSpread,
+            to: TuningParameters.horizontalSpreadRange,
+            fallback: TuningParameters.defaults.horizontalSpread
+        ))
+        let seamSigma: Float = max(0.4, barSigma * 0.63)
+
+        // Stage 1 (cornerRGB / seamRaw): seamSigma (default 1.89 stops at spread=3.0)
+        // so isolated narrow highlights bloom softly and merge with neighbors.
+        gaussianSmooth(scratch.binR, into: &scratch.stage1R, kernel: &scratch.gaussianKernel, sigma: seamSigma)
+        gaussianSmooth(scratch.binG, into: &scratch.stage1G, kernel: &scratch.gaussianKernel, sigma: seamSigma)
+        gaussianSmooth(scratch.binB, into: &scratch.stage1B, kernel: &scratch.gaussianKernel, sigma: seamSigma)
+
+        // Stage 2 (barRGB / menuBar): barSigma (default 3.0 stops)
+        // behind menu text/icons before contrast guard.
+        gaussianSmooth(scratch.binR, into: &scratch.stage2R, kernel: &scratch.gaussianKernel, sigma: barSigma)
+        gaussianSmooth(scratch.binG, into: &scratch.stage2G, kernel: &scratch.gaussianKernel, sigma: barSigma)
+        gaussianSmooth(scratch.binB, into: &scratch.stage2B, kernel: &scratch.gaussianKernel, sigma: barSigma)
+
+        // Step 4: Build Stage-1 unclamped cornerRGB + Stage-2 polarity-aware
+        // hue-preserving contrast-protected barRGB (zero CGColor allocations).
+        var barRGB: [SIMD3<Float>] = []
+        var cornerRGB: [SIMD3<Float>] = []
         var barSignature: [UInt32] = []
         var cornerSignature: [UInt32] = []
         barRGB.reserveCapacity(stopCount)
         cornerRGB.reserveCapacity(stopCount)
-        barColors.reserveCapacity(stopCount)
-        cornerColors.reserveCapacity(stopCount)
         barSignature.reserveCapacity(stopCount)
         cornerSignature.reserveCapacity(stopCount)
 
-        var rawLumaSum = 0.0
-        var minLuma = 1.0
-        var maxLuma = 0.0
+        var rawLumaSum: Double = 0.0
+        var minLuma: Float = 1.0
+        var maxLuma: Float = 0.0
         let midIdx = stopCount / 2
-        var appliedMidR = 0.0
-        var appliedMidG = 0.0
-        var appliedMidB = 0.0
-
-        let mistR = 0.84
-        let mistG = 0.84
-        let mistB = 0.86
-        let mistLuma = 0.2126 * mistR + 0.7152 * mistG + 0.0722 * mistB
+        var appliedMidR: Float = 0.0
+        var appliedMidG: Float = 0.0
+        var appliedMidB: Float = 0.0
 
         let clampedAnchorStrength = TuningParameters.clamp(
             canvasAnchorStrength,
@@ -1763,56 +2402,47 @@ actor ColorSampler {
         let activeAnchor: CanvasColorAnchor? = (canvasAnchor?.stops.count == stopCount && clampedAnchorStrength > 0.001)
             ? canvasAnchor
             : nil
-        let effectiveBarAnchorStrength = activeAnchor.map { clampedAnchorStrength * $0.confidence } ?? 0.0
+        let dynamicAnchorScale = max(0.0, 1.0 - solidStrength)
+        let effectiveBarAnchorStrength = activeAnchor.map { clampedAnchorStrength * $0.confidence * dynamicAnchorScale } ?? 0.0
         let effectiveCornerAnchorStrength = applyContrastGuard
             ? (effectiveBarAnchorStrength * 0.55)
             : effectiveBarAnchorStrength
+        let solidStrengthF = Float(solidStrength)
 
         for i in 0..<stopCount {
-            var r1 = max(0.0, min(1.0, stage1R[i]))
-            var g1 = max(0.0, min(1.0, stage1G[i]))
-            var b1 = max(0.0, min(1.0, stage1B[i]))
-            var r2 = max(0.0, min(1.0, stage2R[i]))
-            var g2 = max(0.0, min(1.0, stage2G[i]))
-            var b2 = max(0.0, min(1.0, stage2B[i]))
+            var r1: Float = max(0.0, min(1.0, scratch.stage1R[i]))
+            var g1: Float = max(0.0, min(1.0, scratch.stage1G[i]))
+            var b1: Float = max(0.0, min(1.0, scratch.stage1B[i]))
+            var r2: Float = max(0.0, min(1.0, scratch.stage2R[i]))
+            var g2: Float = max(0.0, min(1.0, scratch.stage2G[i]))
+            var b2: Float = max(0.0, min(1.0, scratch.stage2B[i]))
 
             if let anchor = activeAnchor, effectiveBarAnchorStrength > 0.001 {
                 let anchorStop = anchor.stops[i]
                 let fused1 = Self.fuseStopWithAnchor(
-                    edge: SIMD3<Double>(r1, g1, b1),
+                    edge: SIMD3<Double>(Double(r1), Double(g1), Double(b1)),
                     anchor: anchorStop,
                     strength: effectiveCornerAnchorStrength
                 )
                 let fused2 = Self.fuseStopWithAnchor(
-                    edge: SIMD3<Double>(r2, g2, b2),
+                    edge: SIMD3<Double>(Double(r2), Double(g2), Double(b2)),
                     anchor: anchorStop,
                     strength: effectiveBarAnchorStrength
                 )
-                r1 = fused1.x; g1 = fused1.y; b1 = fused1.z
-                r2 = fused2.x; g2 = fused2.y; b2 = fused2.z
+                r1 = Float(fused1.x); g1 = Float(fused1.y); b1 = Float(fused1.z)
+                r2 = Float(fused2.x); g2 = Float(fused2.y); b2 = Float(fused2.z)
             }
 
-            let luma1 = 0.2126 * r1 + 0.7152 * g1 + 0.0722 * b1
-            rawLumaSum += luma1
+            let luma1: Float = 0.2126 * r1 + 0.7152 * g1 + 0.0722 * b1
+            rawLumaSum += Double(luma1)
             if luma1 < minLuma { minLuma = luma1 }
             if luma1 > maxLuma { maxLuma = luma1 }
 
-            guard let rawCG = CGColor(
-                colorSpace: colorSpace,
-                components: [CGFloat(r1), CGFloat(g1), CGFloat(b1), 1.0]
-            ) else {
-                return nil
-            }
-            let rawKey = quantizedRGBKey(r: r1, g: g1, b: b1)
-            cornerRGB.append(SIMD3<Double>(r1, g1, b1))
-            cornerColors.append(rawCG)
-            cornerSignature.append(rawKey)
+            let luma2: Float = 0.2126 * r2 + 0.7152 * g2 + 0.0722 * b2
 
-            let luma2 = 0.2126 * r2 + 0.7152 * g2 + 0.0722 * b2
-
-            let barR: Double
-            let barG: Double
-            let barB: Double
+            let barR: Float
+            let barG: Float
+            let barB: Float
             if !applyContrastGuard {
                 barR = r2
                 barG = g2
@@ -1821,8 +2451,8 @@ actor ColorSampler {
                 switch glyphPolarity {
                 case .lightText:
                     if !skipCap && luma2 > knee {
-                        let targetLuma = min(cap, knee + (luma2 - knee) * 0.22)
-                        let (dr, dg, db) = Self.dimPreservingChroma(
+                        let targetLuma: Float = min(cap, knee + (luma2 - knee) * 0.22)
+                        let (dr, dg, db) = Self.dimPreservingChromaFloat(
                             r: r2,
                             g: g2,
                             b: b2,
@@ -1839,8 +2469,8 @@ actor ColorSampler {
                     }
                 case .darkText:
                     if luma2 < 0.56 {
-                        let targetLuma = max(0.56, 0.62 - (0.62 - luma2) * 0.12)
-                        let t = max(0.0, min(1.0, (targetLuma - luma2) / max(0.0001, mistLuma - luma2)))
+                        let targetLuma: Float = max(0.56, 0.62 - (0.62 - luma2) * 0.12)
+                        let t: Float = max(0.0, min(1.0, (targetLuma - luma2) / max(0.0001, mistLuma - luma2)))
                         barR = max(0.0, min(1.0, r2 + t * (mistR - r2)))
                         barG = max(0.0, min(1.0, g2 + t * (mistG - g2)))
                         barB = max(0.0, min(1.0, b2 + t * (mistB - b2)))
@@ -1852,49 +2482,65 @@ actor ColorSampler {
                 }
             }
 
-            if i == midIdx {
-                appliedMidR = barR
-                appliedMidG = barG
-                appliedMidB = barB
+            let finalCornerR: Float
+            let finalCornerG: Float
+            let finalCornerB: Float
+            let finalBarR: Float
+            let finalBarG: Float
+            let finalBarB: Float
+            if solidStrength > 0.001 {
+                let invS: Float = 1.0 - solidStrengthF
+                let targetSolidCorner = applyContrastGuard ? solidBarVec : solidRawVec
+                finalCornerR = max(0.0, min(1.0, r1 * invS + targetSolidCorner.x * solidStrengthF))
+                finalCornerG = max(0.0, min(1.0, g1 * invS + targetSolidCorner.y * solidStrengthF))
+                finalCornerB = max(0.0, min(1.0, b1 * invS + targetSolidCorner.z * solidStrengthF))
+                finalBarR = max(0.0, min(1.0, barR * invS + solidBarVec.x * solidStrengthF))
+                finalBarG = max(0.0, min(1.0, barG * invS + solidBarVec.y * solidStrengthF))
+                finalBarB = max(0.0, min(1.0, barB * invS + solidBarVec.z * solidStrengthF))
+            } else {
+                finalCornerR = r1; finalCornerG = g1; finalCornerB = b1
+                finalBarR = barR; finalBarG = barG; finalBarB = barB
             }
 
-            guard let barCG = CGColor(
-                colorSpace: colorSpace,
-                components: [CGFloat(barR), CGFloat(barG), CGFloat(barB), 1.0]
-            ) else {
-                return nil
+            if i == midIdx {
+                appliedMidR = finalBarR
+                appliedMidG = finalBarG
+                appliedMidB = finalBarB
             }
-            barRGB.append(SIMD3<Double>(barR, barG, barB))
-            barColors.append(barCG)
-            barSignature.append(quantizedRGBKey(r: barR, g: barG, b: barB))
+
+            let cornerVec = SIMD3<Float>(finalCornerR, finalCornerG, finalCornerB)
+            let barVec = SIMD3<Float>(finalBarR, finalBarG, finalBarB)
+            cornerRGB.append(cornerVec)
+            cornerSignature.append(quantizedRGBKey(cornerVec))
+            barRGB.append(barVec)
+            barSignature.append(quantizedRGBKey(barVec))
         }
 
         let rawAverageLuminance = CGFloat(rawLumaSum / Double(stopCount))
-        let leftHex = hexString(r: cornerRGB[0].x, g: cornerRGB[0].y, b: cornerRGB[0].z)
-        let midHex = hexString(r: cornerRGB[midIdx].x, g: cornerRGB[midIdx].y, b: cornerRGB[midIdx].z)
-        let rightHex = hexString(r: cornerRGB[stopCount - 1].x, g: cornerRGB[stopCount - 1].y, b: cornerRGB[stopCount - 1].z)
-        let appliedMidHex = hexString(r: appliedMidR, g: appliedMidG, b: appliedMidB)
+        let leftHex = hexString(r: Double(cornerRGB[0].x), g: Double(cornerRGB[0].y), b: Double(cornerRGB[0].z))
+        let midHex = hexString(r: Double(cornerRGB[midIdx].x), g: Double(cornerRGB[midIdx].y), b: Double(cornerRGB[midIdx].z))
+        let rightHex = hexString(r: Double(cornerRGB[stopCount - 1].x), g: Double(cornerRGB[stopCount - 1].y), b: Double(cornerRGB[stopCount - 1].z))
+        let appliedMidHex = hexString(r: Double(appliedMidR), g: Double(appliedMidG), b: Double(appliedMidB))
 
         let anchorTag = effectiveBarAnchorStrength > 0.001
             ? String(format: " anchor=%d%%", Int(round(effectiveBarAnchorStrength * 100.0)))
             : ""
         let debug = String(
             format: "64-stop minL=%.3f maxL=%.3f left=%@ mid=%@ right=%@",
-            minLuma, maxLuma, leftHex, midHex, rightHex
+            Double(minLuma), Double(maxLuma), leftHex, midHex, rightHex
         ) + anchorTag + (colorSpaceTag.isEmpty ? "" : " \(colorSpaceTag)")
 
         return SampledAppearance(
             barRGB: barRGB,
             cornerRGB: cornerRGB,
-            barColors: barColors,
-            cornerColors: cornerColors,
             barSignature: barSignature,
             cornerSignature: cornerSignature,
-            primaryColor: barColors[midIdx],
+            primaryRGB: barRGB[midIdx],
             averageLuminance: rawAverageLuminance,
             primaryHex: midHex,
             appliedHex: appliedMidHex,
-            debugSummary: debug
+            debugSummary: debug,
+            solidStrength: solidStrength
         )
     }
 
@@ -1916,12 +2562,60 @@ actor ColorSampler {
 
         var maxGain = desiredGain
         let eps = 1e-6
-        for d in [dr, dg, db] {
-            if d > eps {
-                maxGain = min(maxGain, (1.0 - clampedTarget) / d)
-            } else if d < -eps {
-                maxGain = min(maxGain, clampedTarget / (-d))
-            }
+        if dr > eps {
+            maxGain = min(maxGain, (1.0 - clampedTarget) / dr)
+        } else if dr < -eps {
+            maxGain = min(maxGain, clampedTarget / (-dr))
+        }
+        if dg > eps {
+            maxGain = min(maxGain, (1.0 - clampedTarget) / dg)
+        } else if dg < -eps {
+            maxGain = min(maxGain, clampedTarget / (-dg))
+        }
+        if db > eps {
+            maxGain = min(maxGain, (1.0 - clampedTarget) / db)
+        } else if db < -eps {
+            maxGain = min(maxGain, clampedTarget / (-db))
+        }
+        let gain = max(0.0, maxGain)
+        return (
+            max(0.0, min(1.0, clampedTarget + dr * gain)),
+            max(0.0, min(1.0, clampedTarget + dg * gain)),
+            max(0.0, min(1.0, clampedTarget + db * gain))
+        )
+    }
+
+    @inline(__always)
+    private static func dimPreservingChromaFloat(
+        r: Float,
+        g: Float,
+        b: Float,
+        luma: Float,
+        targetLuma: Float
+    ) -> (Float, Float, Float) {
+        let clampedTarget: Float = max(0.0, min(1.0, targetLuma))
+        let dr = r - luma
+        let dg = g - luma
+        let db = b - luma
+        let scale = clampedTarget / max(1e-6, luma)
+        let desiredGain: Float = 1.0 + max(0.0, 1.0 - scale) * 0.35
+
+        var maxGain = desiredGain
+        let eps: Float = 1e-6
+        if dr > eps {
+            maxGain = min(maxGain, (1.0 - clampedTarget) / dr)
+        } else if dr < -eps {
+            maxGain = min(maxGain, clampedTarget / (-dr))
+        }
+        if dg > eps {
+            maxGain = min(maxGain, (1.0 - clampedTarget) / dg)
+        } else if dg < -eps {
+            maxGain = min(maxGain, clampedTarget / (-dg))
+        }
+        if db > eps {
+            maxGain = min(maxGain, (1.0 - clampedTarget) / db)
+        } else if db < -eps {
+            maxGain = min(maxGain, clampedTarget / (-db))
         }
         let gain = max(0.0, maxGain)
         return (
@@ -1932,26 +2626,72 @@ actor ColorSampler {
     }
 
     private static func gaussianSmooth(
-        _ values: [Double],
-        sigma: Double
-    ) -> [Double] {
+        _ values: [Float],
+        into out: inout [Float],
+        kernel: inout [Float],
+        sigma: Float
+    ) {
         let count = values.count
-        guard count > 0, sigma > 0 else { return values }
+        AnalysisScratch.resizeUninitialized(&out, to: count, default: 0)
+        guard count > 0, sigma > 0 else {
+            for i in 0..<count { out[i] = values[i] }
+            return
+        }
+
+        let radius = Int(ceilf(3.0 * sigma))
+        let kernelCount = radius * 2 + 1
+        AnalysisScratch.resizeUninitialized(&kernel, to: kernelCount, default: 0)
+        let denom: Float = 2.0 * sigma * sigma
+        var kernelSum: Float = 0.0
+        for k in -radius...radius {
+            let fk = Float(k)
+            let weight = expf(-(fk * fk) / denom)
+            kernel[k + radius] = weight
+            kernelSum += weight
+        }
+        let invSum: Float = 1.0 / kernelSum
+        for idx in 0..<kernelCount {
+            kernel[idx] *= invSum
+        }
+
+        for i in 0..<count {
+            var acc: Float = 0.0
+            for k in -radius...radius {
+                let sampleIdx = max(0, min(count - 1, i + k))
+                acc += values[sampleIdx] * kernel[k + radius]
+            }
+            out[i] = acc
+        }
+    }
+
+    private static func gaussianSmoothDouble(
+        _ values: [Double],
+        into out: inout [Double],
+        kernel: inout [Double],
+        sigma: Double
+    ) {
+        let count = values.count
+        AnalysisScratch.resizeUninitialized(&out, to: count, default: 0)
+        guard count > 0, sigma > 0 else {
+            for i in 0..<count { out[i] = values[i] }
+            return
+        }
 
         let radius = Int(ceil(3.0 * sigma))
+        let kernelCount = radius * 2 + 1
+        AnalysisScratch.resizeUninitialized(&kernel, to: kernelCount, default: 0)
         let denom = 2.0 * sigma * sigma
-        var kernel = [Double](repeating: 0, count: radius * 2 + 1)
         var kernelSum = 0.0
         for k in -radius...radius {
             let weight = exp(-Double(k * k) / denom)
             kernel[k + radius] = weight
             kernelSum += weight
         }
-        for idx in kernel.indices {
-            kernel[idx] /= kernelSum
+        let invSum = 1.0 / kernelSum
+        for idx in 0..<kernelCount {
+            kernel[idx] *= invSum
         }
 
-        var out = [Double](repeating: 0, count: count)
         for i in 0..<count {
             var acc = 0.0
             for k in -radius...radius {
@@ -1960,13 +2700,19 @@ actor ColorSampler {
             }
             out[i] = acc
         }
-        return out
     }
 
     static func quantizedRGBKey(r: Double, g: Double, b: Double) -> UInt32 {
         let ri = UInt32(max(0, min(255, Int(round(r * 255.0)))) >> 1)
         let gi = UInt32(max(0, min(255, Int(round(g * 255.0)))) >> 1)
         let bi = UInt32(max(0, min(255, Int(round(b * 255.0)))) >> 1)
+        return (ri << 14) | (gi << 7) | bi
+    }
+
+    static func quantizedRGBKey(_ rgb: SIMD3<Float>) -> UInt32 {
+        let ri = UInt32(max(0, min(255, Int(roundf(rgb.x * 255.0)))) >> 1)
+        let gi = UInt32(max(0, min(255, Int(roundf(rgb.y * 255.0)))) >> 1)
+        let bi = UInt32(max(0, min(255, Int(roundf(rgb.z * 255.0)))) >> 1)
         return (ri << 14) | (gi << 7) | bi
     }
 

@@ -1,4 +1,5 @@
 import AppKit
+import Metal
 import QuartzCore
 
 /// Borderless click-through window that sits directly behind normal app windows
@@ -14,9 +15,222 @@ final class MelismaWindow: NSWindow {
     override var canBecomeMain: Bool { false }
 }
 
+private final class MetalOverlayContext {
+    static let shared: MetalOverlayContext? = MetalOverlayContext()
+
+    let device: MTLDevice
+    let commandQueue: MTLCommandQueue
+    let pipelineState: MTLRenderPipelineState
+
+    private init?() {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let commandQueue = device.makeCommandQueue()
+        else {
+            return nil
+        }
+
+        do {
+            let library = try device.makeLibrary(source: Self.shaderSource, options: nil)
+            guard let vertexFn = library.makeFunction(name: "melismaFullscreenVertex"),
+                  let fragmentFn = library.makeFunction(name: "melismaTopFragment")
+            else {
+                return nil
+            }
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vertexFn
+            desc.fragmentFunction = fragmentFn
+            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            desc.colorAttachments[0].isBlendingEnabled = false
+
+            self.device = device
+            self.commandQueue = commandQueue
+            self.pipelineState = try device.makeRenderPipelineState(descriptor: desc)
+        } catch {
+            return nil
+        }
+    }
+
+    private static let shaderSource: String = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct TopUniforms {
+        float2 viewSize;
+        float menuBarHeight;
+        float barY;
+        float seamHeight;
+        float backingScale;
+        float topOpacity;
+        float seamRawOpacity;
+        float barAlpha;
+        float cornerAlpha;
+        uint rawSpanCount;
+        uint mergedSpanCount;
+    };
+
+    struct VertexOut {
+        float4 position [[position]];
+    };
+
+    vertex VertexOut melismaFullscreenVertex(uint vid [[vertex_id]]) {
+        VertexOut out;
+        float2 pos = float2(
+            (vid == 1) ? 3.0f : -1.0f,
+            (vid == 2) ? 3.0f : -1.0f
+        );
+        out.position = float4(pos, 0.0f, 1.0f);
+        return out;
+    }
+
+    static inline float3 sampleStops64(constant float4 *stops, float u) {
+        float fIdx = saturate(u) * 63.0f;
+        uint i0 = min(63u, uint(floor(fIdx)));
+        uint i1 = min(63u, i0 + 1u);
+        float frac = fIdx - float(i0);
+        return mix(stops[i0].xyz, stops[i1].xyz, frac);
+    }
+
+    static inline float linearToP3Component(float c) {
+        c = saturate(c);
+        return (c <= 0.0031308f) ? (12.92f * c) : (1.055f * pow(c, 1.0f / 2.4f) - 0.055f);
+    }
+
+    static inline float3 oklabToDisplayP3(float3 lab) {
+        float l_ = lab.x + 0.3963377922f * lab.y + 0.2158037581f * lab.z;
+        float m_ = lab.x - 0.1055613423f * lab.y - 0.0638541748f * lab.z;
+        float s_ = lab.x - 0.0894841821f * lab.y - 1.2914855379f * lab.z;
+
+        float l = l_ * l_ * l_;
+        float m = m_ * m_ * m_;
+        float s = s_ * s_ * s_;
+
+        float3 linP3 = float3(
+             3.1277689867f * l - 2.2571357955f * m + 0.1293668086f * s,
+            -1.0910090474f * l + 2.4133317583f * m - 0.3223227107f * s,
+            -0.0260108132f * l - 0.5080413257f * m + 1.5340521389f * s
+        );
+
+        return float3(
+            linearToP3Component(linP3.x),
+            linearToP3Component(linP3.y),
+            linearToP3Component(linP3.z)
+        );
+    }
+
+    static inline float interleavedGradientNoise(float2 p) {
+        return fract(52.9829189f * fract(dot(p, float2(0.06711056f, 0.00583715f))));
+    }
+
+    static inline float3 applyTriangularDither(float3 rgb, float2 pixelPos) {
+        float n1 = interleavedGradientNoise(pixelPos);
+        float n2 = interleavedGradientNoise(pixelPos + float2(17.0f, 31.0f));
+        float tri = (n1 - n2) * (0.5f / 255.0f);
+        return saturate(rgb + tri);
+    }
+
+    static inline float evalScrimVeil(float v) {
+        if (v <= 0.16f) {
+            return mix(0.00f, 0.48f, v / 0.16f);
+        } else if (v <= 0.36f) {
+            return mix(0.48f, 0.88f, (v - 0.16f) / 0.20f);
+        } else if (v <= 0.60f) {
+            return mix(0.88f, 0.98f, (v - 0.36f) / 0.24f);
+        } else {
+            return mix(0.98f, 1.00f, (v - 0.60f) / 0.40f);
+        }
+    }
+
+    static inline float evalTopOpacityMask(float v, float topOp) {
+        if (topOp >= 0.998f) {
+            return 1.0f;
+        }
+        float midAlpha = 1.0f - (1.0f - topOp) * 0.25f;
+        if (v <= 0.36f) {
+            return mix(1.0f, midAlpha, v / 0.36f);
+        } else {
+            return mix(midAlpha, topOp, (v - 0.36f) / 0.64f);
+        }
+    }
+
+    static inline float evalHorizMask(float xPt, constant float4 *mergedSpans, uint count) {
+        float hAlpha = 0.0f;
+        for (uint i = 0u; i < count; ++i) {
+            float4 s = mergedSpans[i];
+            float leftA = (s.y > s.x) ? saturate((xPt - s.x) / (s.y - s.x)) : ((xPt >= s.y) ? 1.0f : 0.0f);
+            float rightA = (s.w > s.z) ? saturate((s.w - xPt) / (s.w - s.z)) : ((xPt <= s.z) ? 1.0f : 0.0f);
+            hAlpha = max(hAlpha, min(leftA, rightA));
+        }
+        return hAlpha;
+    }
+
+    fragment float4 melismaTopFragment(
+        VertexOut in [[stage_in]],
+        constant TopUniforms &u [[buffer(0)]],
+        constant float4 *barOKLab [[buffer(1)]],
+        constant float4 *cornerOKLab [[buffer(2)]],
+        constant float2 *rawSpans [[buffer(3)]],
+        constant float4 *mergedSpans [[buffer(4)]]
+    ) {
+        float scale = max(1.0f, u.backingScale);
+        float xPt = in.position.x / scale;
+        float yPt = u.viewSize.y - (in.position.y / scale);
+        float uNorm = saturate(xPt / max(1.0f, u.viewSize.x));
+
+        if (yPt < u.barY) {
+            if (u.cornerAlpha <= 0.0005f || u.seamHeight <= 0.0f || yPt < (u.barY - u.seamHeight)) {
+                return float4(0.0f);
+            }
+            bool inside = false;
+            for (uint i = 0u; i < u.rawSpanCount; ++i) {
+                float2 s = rawSpans[i];
+                if (xPt >= s.x && xPt <= s.y) {
+                    inside = true;
+                    break;
+                }
+            }
+            if (!inside) {
+                return float4(0.0f);
+            }
+            float3 lab = sampleStops64(cornerOKLab, uNorm);
+            float3 rgb = applyTriangularDither(oklabToDisplayP3(lab), in.position.xy);
+            float a = saturate(u.cornerAlpha);
+            return float4(rgb * a, a);
+        }
+
+        if (u.barAlpha <= 0.0005f) {
+            return float4(0.0f);
+        }
+
+        float v = saturate((yPt - u.barY) / max(1.0f, u.menuBarHeight));
+        float3 cornerLab = sampleStops64(cornerOKLab, uNorm);
+        float3 barLab = sampleStops64(barOKLab, uNorm);
+        float veil = evalScrimVeil(v) * saturate(u.seamRawOpacity);
+        float3 lab = mix(cornerLab, barLab, veil);
+        float3 rgb = applyTriangularDither(oklabToDisplayP3(lab), in.position.xy);
+
+        float vertMask = evalTopOpacityMask(v, saturate(u.topOpacity));
+        float horizMask = (u.mergedSpanCount > 0u) ? evalHorizMask(xPt, mergedSpans, u.mergedSpanCount) : 1.0f;
+        float a = saturate(u.barAlpha * vertMask * horizMask);
+        return float4(rgb * a, a);
+    }
+    """
+}
+
 final class MelismaBackingView: NSView {
-    private static let fixedStopLocations: [NSNumber] = (0..<ColorSampler.profileStopCount).map {
-        NSNumber(value: Double($0) / Double(ColorSampler.profileStopCount - 1))
+    private static let maxSpans = 16
+
+    private struct TopUniforms {
+        var viewSize: SIMD2<Float>
+        var menuBarHeight: Float
+        var barY: Float
+        var seamHeight: Float
+        var backingScale: Float
+        var topOpacity: Float
+        var seamRawOpacity: Float
+        var barAlpha: Float
+        var cornerAlpha: Float
+        var rawSpanCount: UInt32
+        var mergedSpanCount: UInt32
     }
 
     private struct SpanKey: Equatable {
@@ -34,6 +248,7 @@ final class MelismaBackingView: NSView {
         let topOpacityKey: Int
         let seamRawOpacityKey: Int
         let cornerOverlap: Int
+        let menuBarHeightKey: Int
         let maskMenuBarToSpans: Bool
         let seamSpans: [SpanKey]
         let barSignature: [UInt32]
@@ -46,67 +261,76 @@ final class MelismaBackingView: NSView {
         let colorKey: UInt32
     }
 
-    private let menuBarHeight: CGFloat
-    private let isBottomStrip: Bool
-
-    // Pure CALayer architecture (zero CABackdropLayer):
-    // 1. Opaque 64-stop smooth under-corner backing (y = 0 .. barY + 1), masked to seamSpans.
-    private let cornerLayer = CAGradientLayer()
-    private let cornerMaskLayer = CAShapeLayer()
-
-    // 2. Menu bar container hierarchy:
-    //    - menuBarSpanContainerLayer: optional horizontal feathered span mask for non-maximized windows
-    //      so narrow windows never paint over exposed desktop wallpaper.
-    //    - menuBarGroupLayer: shared vertical alpha mask (topOpacity), wrapping a two-layer Liquid Glass stack:
-    //      a) rawMenuBarLayer (bottom): 64-stop Stage-1 true original app color flowing seamlessly from
-    //         `cornerLayer` and the foreground window's top edge (zero seam step).
-    //      b) scrimMenuBarLayer (top): 64-stop Stage-2 calm & contrast-protected legibility veil masked
-    //         vertically from alpha=0.0 at the bottom seam (y=0) to alpha=0.98..1.0 behind menu glyphs.
-    private let menuBarSpanContainerLayer = CALayer()
-    private let menuBarHorizontalMask = CAGradientLayer()
-    private let menuBarGroupLayer = CALayer()
-    private let rawMenuBarLayer = CAGradientLayer()
-    private let scrimMenuBarLayer = CAGradientLayer()
-    private let scrimVeilMaskLayer = CAGradientLayer()
-    private let menuBarAlphaMask = CAGradientLayer()
-
-    // Bottom-strip architecture (clean layer = -1 OLED black mask).
-    private let bottomFillLayer = CAShapeLayer()
-
-    private final class DisplayLinkProxy: NSObject {
+    private final class MetalDisplayLinkProxy: NSObject, CAMetalDisplayLinkDelegate {
         weak var owner: MelismaBackingView?
 
         init(owner: MelismaBackingView) {
             self.owner = owner
         }
 
-        @objc func tick(_ link: CADisplayLink) {
-            owner?.handleColorDisplayLinkTick(link)
+        func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
+            owner?.handleMetalDisplayLinkUpdate(update)
         }
     }
+
+    private let menuBarHeight: CGFloat
+    private let isBottomStrip: Bool
+
+    // Single Display-P3 SDR-locked CAMetalLayer for the top strip (replaces 7 CALayers).
+    private let metalLayer = CAMetalLayer()
+
+    // Bottom-strip architecture (clean layer = -1 OLED black mask).
+    private let bottomFillLayer = CAShapeLayer()
 
     private var lastTopKey: TopRenderKey?
     private var lastBottomKey: BottomRenderKey?
     private var currentVisible: Bool = false
     private var currentBottomColor: CGColor = CGColor(gray: 0, alpha: 0)
 
-    // On-demand 60/120Hz DisplayLink state for silky continuous interpolation of all 64 stops,
-    // top opacity, and seamRaw opacity (0% CPU when converged).
-    private var colorDisplayLink: CADisplayLink?
+    // On-demand CAMetalDisplayLink & critically-damped 2nd-order OKLab spring state (0% CPU/GPU when idle).
+    private var metalDisplayLink: CAMetalDisplayLink?
+    private var metalDisplayLinkProxy: MetalDisplayLinkProxy?
     private var lastDisplayLinkTimestamp: CFTimeInterval = 0
     private var activeColorSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
-    private var currentBarRGB: [SIMD3<Double>] = []
-    private var targetBarRGB: [SIMD3<Double>] = []
-    private var currentCornerRGB: [SIMD3<Double>] = []
-    private var targetCornerRGB: [SIMD3<Double>] = []
-    private var currentTopOpacity: Double = 0.90
-    private var targetTopOpacity: Double = 0.90
-    private var currentSeamRawOpacity: Double = 0.0
-    private var targetSeamRawOpacity: Double = 0.0
-    private var activeTransitionDuration: CFTimeInterval = 0.36
+
+    private var hasInitializedOKLab: Bool = false
+    private var currentBarOKLab: [SIMD4<Float>] = Array(repeating: .zero, count: ColorSampler.profileStopCount)
+    private var targetBarOKLab: [SIMD4<Float>] = Array(repeating: .zero, count: ColorSampler.profileStopCount)
+    private var barOKLabVel: [SIMD4<Float>] = Array(repeating: .zero, count: ColorSampler.profileStopCount)
+
+    private var currentCornerOKLab: [SIMD4<Float>] = Array(repeating: .zero, count: ColorSampler.profileStopCount)
+    private var targetCornerOKLab: [SIMD4<Float>] = Array(repeating: .zero, count: ColorSampler.profileStopCount)
+    private var cornerOKLabVel: [SIMD4<Float>] = Array(repeating: .zero, count: ColorSampler.profileStopCount)
+
+    private var currentTopOpacity: Float = 0.90
+    private var targetTopOpacity: Float = 0.90
+    private var topOpacityVel: Float = 0.0
+
+    private var currentSeamRawOpacity: Float = 0.0
+    private var targetSeamRawOpacity: Float = 0.0
+    private var seamRawOpacityVel: Float = 0.0
+
+    private var currentBarAlpha: Float = 0.0
+    private var targetBarAlpha: Float = 0.0
+    private var barAlphaVel: Float = 0.0
+
+    private var currentCornerAlpha: Float = 0.0
+    private var targetCornerAlpha: Float = 0.0
+    private var cornerAlphaVel: Float = 0.0
+
+    private var colorSpringOmega: Float = Float(4.6 / 0.36)
+    private var fadeSpringOmega: Float = Float(4.6 / 0.20)
+
+    private var activeMenuBarHeight: CGFloat
+    private var activeCornerOverlap: CGFloat = 0
+    private var rawSpansBuffer: [SIMD2<Float>] = Array(repeating: .zero, count: MelismaBackingView.maxSpans)
+    private var rawSpanCount: UInt32 = 0
+    private var mergedSpansBuffer: [SIMD4<Float>] = Array(repeating: .zero, count: MelismaBackingView.maxSpans)
+    private var mergedSpanCount: UInt32 = 0
 
     init(frame frameRect: NSRect, menuBarHeight: CGFloat, isBottomStrip: Bool = false) {
         self.menuBarHeight = menuBarHeight
+        self.activeMenuBarHeight = menuBarHeight
         self.isBottomStrip = isBottomStrip
         super.init(frame: frameRect)
         wantsLayer = true
@@ -121,13 +345,44 @@ final class MelismaBackingView: NSView {
     }
 
     deinit {
-        colorDisplayLink?.invalidate()
-        colorDisplayLink = nil
+        stopMetalDisplayLink()
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layout() {
+        super.layout()
+        if isBottomStrip {
+            bottomFillLayer.frame = bounds
+        } else {
+            let sizeChanged = syncMetalLayerDrawableSize()
+            if sizeChanged && metalDisplayLink == nil && (currentVisible || currentBarAlpha > 0.001 || currentCornerAlpha > 0.001) {
+                renderImmediateFrame()
+            }
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if !isBottomStrip {
+            let sizeChanged = syncMetalLayerDrawableSize()
+            if sizeChanged && metalDisplayLink == nil && (currentVisible || currentBarAlpha > 0.001 || currentCornerAlpha > 0.001) {
+                renderImmediateFrame()
+            }
+        }
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        if !isBottomStrip {
+            let sizeChanged = syncMetalLayerDrawableSize()
+            if sizeChanged && metalDisplayLink == nil && (currentVisible || currentBarAlpha > 0.001 || currentCornerAlpha > 0.001) {
+                renderImmediateFrame()
+            }
+        }
     }
 
     private func setupBottomStrip() {
@@ -140,93 +395,46 @@ final class MelismaBackingView: NSView {
     }
 
     private func setupTopStrip() {
-        let width = bounds.width
-        let height = bounds.height
-        let barY = max(0, height - menuBarHeight)
+        metalLayer.device = MetalOverlayContext.shared?.device
+        metalLayer.pixelFormat = .bgra8Unorm
+        metalLayer.isOpaque = false
+        metalLayer.framebufferOnly = true
+        metalLayer.maximumDrawableCount = 2
+        metalLayer.displaySyncEnabled = false
+        metalLayer.wantsExtendedDynamicRangeContent = false
+        metalLayer.colorspace = activeColorSpace
+        metalLayer.actions = Self.disabledLayerActions
+        Self.lockStandardDynamicRange(metalLayer)
 
-        // 1. Under-corner smooth 64-stop opaque layer (fixed 64 locations set once at init).
-        cornerLayer.frame = CGRect(x: 0, y: 0, width: width, height: barY + 1)
-        cornerLayer.startPoint = CGPoint(x: 0, y: 0.5)
-        cornerLayer.endPoint = CGPoint(x: 1, y: 0.5)
-        cornerLayer.locations = Self.fixedStopLocations
-        cornerLayer.opacity = 0
-        cornerLayer.actions = Self.disabledLayerActions
-        Self.lockStandardDynamicRange(cornerLayer)
+        _ = syncMetalLayerDrawableSize()
+        layer?.addSublayer(metalLayer)
+    }
 
-        cornerMaskLayer.frame = cornerLayer.bounds
-        cornerMaskLayer.fillColor = CGColor(gray: 1, alpha: 1)
-        cornerMaskLayer.actions = Self.disabledLayerActions
-        cornerLayer.mask = cornerMaskLayer
-        layer?.addSublayer(cornerLayer)
+    private func currentBackingScale() -> CGFloat {
+        window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+    }
 
-        // 2. Menu bar span container + group container + 64-stop horizontal layers (fixed 64 locations set once at init).
-        menuBarSpanContainerLayer.frame = CGRect(x: 0, y: barY, width: width, height: menuBarHeight)
-        menuBarSpanContainerLayer.actions = Self.disabledLayerActions
-        Self.lockStandardDynamicRange(menuBarSpanContainerLayer)
-
-        menuBarHorizontalMask.frame = menuBarSpanContainerLayer.bounds
-        menuBarHorizontalMask.startPoint = CGPoint(x: 0.0, y: 0.5)
-        menuBarHorizontalMask.endPoint = CGPoint(x: 1.0, y: 0.5)
-        menuBarHorizontalMask.actions = Self.disabledLayerActions
-
-        menuBarGroupLayer.frame = menuBarSpanContainerLayer.bounds
-        menuBarGroupLayer.opacity = 0
-        menuBarGroupLayer.actions = Self.disabledLayerActions
-        Self.lockStandardDynamicRange(menuBarGroupLayer)
-
-        rawMenuBarLayer.frame = menuBarGroupLayer.bounds
-        rawMenuBarLayer.startPoint = CGPoint(x: 0, y: 0.5)
-        rawMenuBarLayer.endPoint = CGPoint(x: 1, y: 0.5)
-        rawMenuBarLayer.locations = Self.fixedStopLocations
-        rawMenuBarLayer.opacity = 1
-        rawMenuBarLayer.actions = Self.disabledLayerActions
-        Self.lockStandardDynamicRange(rawMenuBarLayer)
-
-        scrimMenuBarLayer.frame = menuBarGroupLayer.bounds
-        scrimMenuBarLayer.startPoint = CGPoint(x: 0, y: 0.5)
-        scrimMenuBarLayer.endPoint = CGPoint(x: 1, y: 0.5)
-        scrimMenuBarLayer.locations = Self.fixedStopLocations
-        scrimMenuBarLayer.opacity = 1
-        scrimMenuBarLayer.isHidden = true
-        scrimMenuBarLayer.actions = Self.disabledLayerActions
-        Self.lockStandardDynamicRange(scrimMenuBarLayer)
-
-        // Two-layer Liquid Glass legibility veil: 0.00 right at the window seam (y=0) so the raw app
-        // gradient flows upward uninterrupted, then rises smoothly to 0.88..1.00 across menu bar glyphs.
-        scrimVeilMaskLayer.frame = scrimMenuBarLayer.bounds
-        scrimVeilMaskLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
-        scrimVeilMaskLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
-        scrimVeilMaskLayer.colors = [
-            CGColor(gray: 1, alpha: 0.00),
-            CGColor(gray: 1, alpha: 0.48),
-            CGColor(gray: 1, alpha: 0.88),
-            CGColor(gray: 1, alpha: 0.98),
-            CGColor(gray: 1, alpha: 1.00),
-        ]
-        scrimVeilMaskLayer.locations = [0.00, 0.16, 0.36, 0.60, 1.00]
-        scrimVeilMaskLayer.actions = Self.disabledLayerActions
-        scrimMenuBarLayer.mask = scrimVeilMaskLayer
-
-        // Vertical alpha mask: in non-flipped AppKit CALayer coords, y=0 is bottom seam, y=1 is top bezel.
-        menuBarAlphaMask.frame = menuBarGroupLayer.bounds
-        menuBarAlphaMask.startPoint = CGPoint(x: 0.5, y: 0.0)
-        menuBarAlphaMask.endPoint = CGPoint(x: 0.5, y: 1.0)
-        menuBarAlphaMask.actions = Self.disabledLayerActions
-
-        menuBarGroupLayer.addSublayer(rawMenuBarLayer)
-        menuBarGroupLayer.addSublayer(scrimMenuBarLayer)
-        menuBarSpanContainerLayer.addSublayer(menuBarGroupLayer)
-        layer?.addSublayer(menuBarSpanContainerLayer)
+    @discardableResult
+    private func syncMetalLayerDrawableSize() -> Bool {
+        let scale = max(1.0, currentBackingScale())
+        metalLayer.frame = bounds
+        metalLayer.contentsScale = scale
+        let w = max(1, Int(round(bounds.width * scale)))
+        let h = max(1, Int(round(bounds.height * scale)))
+        let newSize = CGSize(width: w, height: h)
+        if metalLayer.drawableSize != newSize {
+            metalLayer.drawableSize = newSize
+            return true
+        }
+        return false
     }
 
     func updateTop(
         menuBarHeight: CGFloat,
         cornerOverlap: CGFloat,
         seamSpans: [ClosedRange<CGFloat>],
-        barRGB: [SIMD3<Double>] = [],
-        cornerRGB: [SIMD3<Double>] = [],
-        barColors: [CGColor],
-        cornerColors: [CGColor],
+        barRGB: [SIMD3<Float>],
+        cornerRGB: [SIMD3<Float>],
         barSignature: [UInt32],
         cornerSignature: [UInt32],
         colorSpace: CGColorSpace? = nil,
@@ -244,12 +452,13 @@ final class MelismaBackingView: NSView {
         let clampedSeamRaw = max(0.0, min(1.0, seamRawOpacity))
         let seamRawOpacityKey = Int(round(clampedSeamRaw * 200.0))
 
-        // O(1) State Diffing (64-stop >>1 quantized signatures): skip all CALayer work when unchanged.
+        // O(1) State Diffing (64-stop quantized signatures): skip all Metal/spring work when unchanged.
         let key = TopRenderKey(
             visible: visible,
             topOpacityKey: topOpacityKey,
             seamRawOpacityKey: seamRawOpacityKey,
             cornerOverlap: Int(round(cornerOverlap * 2.0)),
+            menuBarHeightKey: Int(round(menuBarHeight * 2.0)),
             maskMenuBarToSpans: maskMenuBarToSpans,
             seamSpans: visible ? seamSpans.map(SpanKey.init) : [],
             barSignature: visible ? barSignature : [],
@@ -260,240 +469,461 @@ final class MelismaBackingView: NSView {
         }
         let wasVisible = currentVisible
         lastTopKey = key
+        currentVisible = visible
 
         let width = bounds.width
-        let barY = max(0, bounds.height - menuBarHeight)
+        activeMenuBarHeight = menuBarHeight
+        activeCornerOverlap = max(0, cornerOverlap)
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-
-        let cornerPath = CGMutablePath()
-        var hasCornerSeam = false
-        if visible && cornerOverlap > 0 {
-            let seamHeight = min(cornerOverlap, barY)
-            for span in seamSpans {
-                let x0 = max(0, min(width, span.lowerBound))
-                let x1 = max(x0, min(width, span.upperBound))
-                if x1 - x0 > 4 {
-                    cornerPath.addRect(CGRect(x: x0, y: barY - seamHeight, width: x1 - x0, height: seamHeight + 1))
-                    hasCornerSeam = true
-                }
-            }
+        if let colorSpace {
+            let resolvedCS = (colorSpace.name != nil ? colorSpace : nil)
+                ?? CGColorSpace(name: CGColorSpace.displayP3)
+                ?? colorSpace
+            activeColorSpace = resolvedCS
+            metalLayer.colorspace = resolvedCS
         }
-        cornerMaskLayer.path = cornerPath
+
+        let resolvedFadeDuration = fadeDuration ?? (visible ? 0.20 : 0.10)
+        fadeSpringOmega = Float(4.6 / max(0.06, resolvedFadeDuration))
 
         if visible {
-            if let colorSpace {
-                activeColorSpace = colorSpace
-            }
-            let targetBar = Self.normalizeRGB(barRGB, fallbackColors: barColors)
-            let targetCorner = Self.normalizeRGB(cornerRGB, fallbackColors: cornerColors)
-            let showSeamRaw = (barSignature != cornerSignature) && (clampedSeamRaw > 0.005)
-            let resolvedSeamRawTarget = showSeamRaw ? Double(clampedSeamRaw) : 0.0
-
-            if maskMenuBarToSpans,
-               let hMask = Self.horizontalMaskStops(for: seamSpans, width: width)
-            {
-                menuBarHorizontalMask.frame = menuBarSpanContainerLayer.bounds
-                menuBarHorizontalMask.locations = hMask.locations
-                menuBarHorizontalMask.colors = hMask.alphas.map { CGColor(gray: 1, alpha: $0) }
-                if menuBarSpanContainerLayer.mask !== menuBarHorizontalMask {
-                    menuBarSpanContainerLayer.mask = menuBarHorizontalMask
+            // Update raw spans (under-corner mask) and merged feathered spans (menu bar horizontal mask).
+            let barY = max(0, bounds.height - menuBarHeight)
+            let seamHeight = min(activeCornerOverlap, barY)
+            var rawIdx = 0
+            if seamHeight > 0 {
+                for span in seamSpans {
+                    let x0 = max(0, min(width, span.lowerBound))
+                    let x1 = max(x0, min(width, span.upperBound))
+                    if x1 - x0 > 4, rawIdx < Self.maxSpans {
+                        rawSpansBuffer[rawIdx] = SIMD2<Float>(Float(x0), Float(x1))
+                        rawIdx += 1
+                    }
                 }
-            } else if menuBarSpanContainerLayer.mask != nil {
-                menuBarSpanContainerLayer.mask = nil
+            }
+            rawSpanCount = UInt32(rawIdx)
+            let hasCornerSeam = (rawIdx > 0)
+
+            updateMergedSpansBuffer(
+                seamSpans: seamSpans,
+                width: width,
+                maskMenuBarToSpans: maskMenuBarToSpans
+            )
+
+            // Convert 64-stop Display P3 -> OKLab once per TopRenderKey change.
+            Self.displayP3StopsToOKLab(barRGB, into: &targetBarOKLab)
+            Self.displayP3StopsToOKLab(cornerRGB, into: &targetCornerOKLab)
+
+            let showSeamRaw = (barSignature != cornerSignature) && (clampedSeamRaw > 0.005)
+            targetTopOpacity = Float(clampedOpacity)
+            targetSeamRawOpacity = showSeamRaw ? Float(clampedSeamRaw) : 0.0
+            targetBarAlpha = 1.0
+            targetCornerAlpha = hasCornerSeam ? 1.0 : 0.0
+
+            let shouldSnapColors = !wasVisible || !hasInitializedOKLab || colorCrossfadeDuration <= 0.005
+            if shouldSnapColors {
+                currentBarOKLab = targetBarOKLab
+                currentCornerOKLab = targetCornerOKLab
+                zeroColorVelocities()
+                currentTopOpacity = targetTopOpacity
+                topOpacityVel = 0
+                currentSeamRawOpacity = targetSeamRawOpacity
+                seamRawOpacityVel = 0
+                hasInitializedOKLab = true
+            } else {
+                colorSpringOmega = Float(4.6 / max(0.06, colorCrossfadeDuration))
             }
 
-            let canAnimate = wasVisible
-                && colorCrossfadeDuration > 0.005
-                && currentBarRGB.count == ColorSampler.profileStopCount
-                && currentCornerRGB.count == ColorSampler.profileStopCount
+            if resolvedFadeDuration <= 0.005 {
+                currentBarAlpha = targetBarAlpha
+                barAlphaVel = 0
+                currentCornerAlpha = targetCornerAlpha
+                cornerAlphaVel = 0
+            }
 
-            targetBarRGB = targetBar
-            targetCornerRGB = targetCorner
-            targetTopOpacity = Double(clampedOpacity)
-            targetSeamRawOpacity = resolvedSeamRawTarget
-            activeTransitionDuration = max(0.06, colorCrossfadeDuration)
-
-            if canAnimate {
-                startColorDisplayLinkIfNeeded()
+            if needsSpringAnimation() {
+                startMetalDisplayLinkIfNeeded()
             } else {
-                stopColorDisplayLink()
-                currentBarRGB = targetBar
-                currentCornerRGB = targetCorner
-                currentTopOpacity = Double(clampedOpacity)
-                currentSeamRawOpacity = resolvedSeamRawTarget
-                applyInterpolatedColorsToLayers()
+                snapAllTargetsAndZeroVelocities()
+                stopMetalDisplayLink()
+                renderImmediateFrame()
             }
         } else {
-            stopColorDisplayLink()
+            // Smoothly fade barAlpha & cornerAlpha to 0 (barRGB/cornerRGB may be empty).
+            targetBarAlpha = 0.0
+            targetCornerAlpha = 0.0
+
+            if resolvedFadeDuration <= 0.005 || (currentBarAlpha < 0.002 && currentCornerAlpha < 0.002 && abs(barAlphaVel) < 0.01 && abs(cornerAlphaVel) < 0.01) {
+                currentBarAlpha = 0.0
+                barAlphaVel = 0.0
+                currentCornerAlpha = 0.0
+                cornerAlphaVel = 0.0
+                stopMetalDisplayLink()
+                renderImmediateFrame()
+            } else {
+                startMetalDisplayLinkIfNeeded()
+            }
         }
-
-        CATransaction.commit()
-
-        let targetBarOpacity: Float = visible ? 1.0 : 0.0
-        let targetCornerOpacity: Float = (visible && hasCornerSeam) ? 1.0 : 0.0
-        let duration = fadeDuration ?? (visible ? 0.20 : 0.10)
-
-        if menuBarGroupLayer.opacity != targetBarOpacity || visible != wasVisible {
-            animateOpacity(of: menuBarGroupLayer, to: targetBarOpacity, duration: duration)
-        }
-        if cornerLayer.opacity != targetCornerOpacity {
-            animateOpacity(of: cornerLayer, to: targetCornerOpacity, duration: duration)
-        }
-
-        currentVisible = visible
     }
 
-    private func startColorDisplayLinkIfNeeded() {
-        guard colorDisplayLink == nil else { return }
-        let proxy = DisplayLinkProxy(owner: self)
-        let link = self.displayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
-        lastDisplayLinkTimestamp = 0
-        link.add(to: .main, forMode: .common)
-        colorDisplayLink = link
-    }
-
-    private func stopColorDisplayLink() {
-        colorDisplayLink?.invalidate()
-        colorDisplayLink = nil
-        lastDisplayLinkTimestamp = 0
-    }
-
-    fileprivate func handleColorDisplayLinkTick(_ link: CADisplayLink) {
-        let count = ColorSampler.profileStopCount
-        guard currentVisible,
-              currentBarRGB.count == count,
-              targetBarRGB.count == count,
-              currentCornerRGB.count == count,
-              targetCornerRGB.count == count
-        else {
-            stopColorDisplayLink()
+    private func updateMergedSpansBuffer(
+        seamSpans: [ClosedRange<CGFloat>],
+        width: CGFloat,
+        maskMenuBarToSpans: Bool,
+        edgeSnap: CGFloat = 12.0,
+        featherPt: CGFloat = 28.0
+    ) {
+        guard maskMenuBarToSpans, width > 0 else {
+            mergedSpanCount = 0
+            return
+        }
+        let merged = Self.mergedSpans(seamSpans, width: width)
+        guard !merged.isEmpty else {
+            mergedSpanCount = 0
+            return
+        }
+        if merged.count == 1,
+           merged[0].lowerBound <= edgeSnap,
+           merged[0].upperBound >= width - edgeSnap
+        {
+            mergedSpanCount = 0
             return
         }
 
-        let now = link.timestamp
+        let count = min(merged.count, Self.maxSpans)
+        for idx in 0..<count {
+            let span = merged[idx]
+            let leftTouchesEdge = (span.lowerBound <= edgeSnap)
+            let rightTouchesEdge = (span.upperBound >= width - edgeSnap)
+            let prevRight = (idx > 0) ? merged[idx - 1].upperBound : 0
+            let nextLeft = (idx + 1 < merged.count) ? merged[idx + 1].lowerBound : width
+
+            let fadeStart: CGFloat
+            let solidStart: CGFloat
+            if leftTouchesEdge {
+                fadeStart = 0
+                solidStart = 0
+            } else {
+                let availLeft = (idx > 0) ? max(0, (span.lowerBound - prevRight) * 0.45) : span.lowerBound
+                let fLeft = min(featherPt, availLeft)
+                fadeStart = max(0, span.lowerBound - fLeft)
+                solidStart = span.lowerBound
+            }
+
+            let solidEnd: CGFloat
+            let fadeEnd: CGFloat
+            if rightTouchesEdge {
+                solidEnd = width
+                fadeEnd = width
+            } else {
+                let availRight = (idx + 1 < merged.count) ? max(0, (nextLeft - span.upperBound) * 0.45) : (width - span.upperBound)
+                let fRight = min(featherPt, availRight)
+                solidEnd = span.upperBound
+                fadeEnd = min(width, span.upperBound + fRight)
+            }
+
+            mergedSpansBuffer[idx] = SIMD4<Float>(
+                Float(fadeStart),
+                Float(solidStart),
+                Float(solidEnd),
+                Float(fadeEnd)
+            )
+        }
+        mergedSpanCount = UInt32(count)
+    }
+
+    private func startMetalDisplayLinkIfNeeded() {
+        guard metalDisplayLink == nil else { return }
+        let link = CAMetalDisplayLink(metalLayer: metalLayer)
+        let proxy = MetalDisplayLinkProxy(owner: self)
+        metalDisplayLinkProxy = proxy
+        link.delegate = proxy
+        // Cap ambient menu-bar crossfades at 60Hz (30Hz in Low Power Mode) so subtle color glides
+        // never force ProMotion panels and WindowServer up to 120Hz compositing.
+        if ProcessInfo.processInfo.isLowPowerModeEnabled {
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 20, maximum: 30, preferred: 30)
+        } else {
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 60, preferred: 60)
+        }
+        link.preferredFrameLatency = 1
+        lastDisplayLinkTimestamp = 0
+        link.add(to: .main, forMode: .common)
+        metalDisplayLink = link
+    }
+
+    private func stopMetalDisplayLink() {
+        metalDisplayLink?.invalidate()
+        metalDisplayLink = nil
+        metalDisplayLinkProxy = nil
+        lastDisplayLinkTimestamp = 0
+    }
+
+    private func zeroColorVelocities() {
+        let count = ColorSampler.profileStopCount
+        for i in 0..<count {
+            barOKLabVel[i] = .zero
+            cornerOKLabVel[i] = .zero
+        }
+    }
+
+    private func snapAllTargetsAndZeroVelocities() {
+        currentBarOKLab = targetBarOKLab
+        currentCornerOKLab = targetCornerOKLab
+        zeroColorVelocities()
+        currentTopOpacity = targetTopOpacity
+        topOpacityVel = 0
+        currentSeamRawOpacity = targetSeamRawOpacity
+        seamRawOpacityVel = 0
+        currentBarAlpha = targetBarAlpha
+        barAlphaVel = 0
+        currentCornerAlpha = targetCornerAlpha
+        cornerAlphaVel = 0
+    }
+
+    private func needsSpringAnimation() -> Bool {
+        if abs(targetBarAlpha - currentBarAlpha) >= 0.002 || abs(barAlphaVel) >= 0.01 { return true }
+        if abs(targetCornerAlpha - currentCornerAlpha) >= 0.002 || abs(cornerAlphaVel) >= 0.01 { return true }
+        if abs(targetTopOpacity - currentTopOpacity) >= 0.002 || abs(topOpacityVel) >= 0.01 { return true }
+        if abs(targetSeamRawOpacity - currentSeamRawOpacity) >= 0.002 || abs(seamRawOpacityVel) >= 0.01 { return true }
+
+        let count = ColorSampler.profileStopCount
+        for i in 0..<count {
+            let db = targetBarOKLab[i] - currentBarOKLab[i]
+            let vb = barOKLabVel[i]
+            if max(abs(db.x), max(abs(db.y), abs(db.z))) >= 0.0012
+                || max(abs(vb.x), max(abs(vb.y), abs(vb.z))) >= 0.004
+            {
+                return true
+            }
+            let dc = targetCornerOKLab[i] - currentCornerOKLab[i]
+            let vc = cornerOKLabVel[i]
+            if max(abs(dc.x), max(abs(dc.y), abs(dc.z))) >= 0.0012
+                || max(abs(vc.x), max(abs(vc.y), abs(vc.z))) >= 0.004
+            {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Analytical closed-form critically-damped 2nd-order spring (zeta = 1.0, C1 continuous velocity, zero overshoot).
+    @inline(__always)
+    private static func advanceSpringScalar(
+        _ value: inout Float,
+        velocity: inout Float,
+        target: Float,
+        omega: Float,
+        dt: Float
+    ) -> (Float, Float) {
+        let d = value - target
+        let c2 = velocity + omega * d
+        let decay = exp(-omega * dt)
+        let newD = (d + c2 * dt) * decay
+        let newV = (velocity - omega * c2 * dt) * decay
+        value = target + newD
+        velocity = newV
+        return (abs(newD), abs(newV))
+    }
+
+    @inline(__always)
+    private static func advanceSpringLab(
+        _ value: inout SIMD4<Float>,
+        velocity: inout SIMD4<Float>,
+        target: SIMD4<Float>,
+        omega: Float,
+        dt: Float
+    ) -> (Float, Float) {
+        let d = value - target
+        let c2 = velocity + omega * d
+        let decay = exp(-omega * dt)
+        let newD = (d + c2 * dt) * decay
+        let newV = (velocity - omega * c2 * dt) * decay
+        value = SIMD4<Float>(target.x + newD.x, target.y + newD.y, target.z + newD.z, 0)
+        velocity = SIMD4<Float>(newV.x, newV.y, newV.z, 0)
+        return (
+            max(abs(newD.x), max(abs(newD.y), abs(newD.z))),
+            max(abs(newV.x), max(abs(newV.y), abs(newV.z)))
+        )
+    }
+
+    fileprivate func handleMetalDisplayLinkUpdate(_ update: CAMetalDisplayLink.Update) {
+        let now = update.targetTimestamp
         let rawDt = (lastDisplayLinkTimestamp > 0) ? (now - lastDisplayLinkTimestamp) : (1.0 / 60.0)
         lastDisplayLinkTimestamp = now
-        let dt = max(1.0 / 240.0, min(0.05, rawDt))
+        let dt = Float(max(1.0 / 240.0, min(1.0 / 20.0, rawDt)))
 
-        // Framerate-independent exponential glide reaching ~96% within `activeTransitionDuration`.
-        let tau = max(0.02, activeTransitionDuration / 3.2)
-        let alpha = 1.0 - exp(-dt / tau)
+        var maxOKLabDiff: Float = 0
+        var maxOKLabVel: Float = 0
 
-        var maxRGBDiff = 0.0
-        for i in 0..<count {
-            let cb = currentBarRGB[i]
-            let tb = targetBarRGB[i]
-            let nb = cb + (tb - cb) * alpha
-            currentBarRGB[i] = nb
-            maxRGBDiff = max(maxRGBDiff, abs(tb.x - nb.x), abs(tb.y - nb.y), abs(tb.z - nb.z))
+        if currentVisible {
+            let count = ColorSampler.profileStopCount
+            let cOmega = colorSpringOmega
+            for i in 0..<count {
+                let (bd, bv) = Self.advanceSpringLab(&currentBarOKLab[i], velocity: &barOKLabVel[i], target: targetBarOKLab[i], omega: cOmega, dt: dt)
+                if bd > maxOKLabDiff { maxOKLabDiff = bd }
+                if bv > maxOKLabVel { maxOKLabVel = bv }
 
-            let cc = currentCornerRGB[i]
-            let tc = targetCornerRGB[i]
-            let nc = cc + (tc - cc) * alpha
-            currentCornerRGB[i] = nc
-            maxRGBDiff = max(maxRGBDiff, abs(tc.x - nc.x), abs(tc.y - nc.y), abs(tc.z - nc.z))
+                let (cd, cv) = Self.advanceSpringLab(&currentCornerOKLab[i], velocity: &cornerOKLabVel[i], target: targetCornerOKLab[i], omega: cOmega, dt: dt)
+                if cd > maxOKLabDiff { maxOKLabDiff = cd }
+                if cv > maxOKLabVel { maxOKLabVel = cv }
+            }
         }
 
-        currentTopOpacity += (targetTopOpacity - currentTopOpacity) * alpha
-        currentSeamRawOpacity += (targetSeamRawOpacity - currentSeamRawOpacity) * alpha
+        let (opD, opV) = Self.advanceSpringScalar(&currentTopOpacity, velocity: &topOpacityVel, target: targetTopOpacity, omega: colorSpringOmega, dt: dt)
+        let (srD, srV) = Self.advanceSpringScalar(&currentSeamRawOpacity, velocity: &seamRawOpacityVel, target: targetSeamRawOpacity, omega: colorSpringOmega, dt: dt)
+        let (baD, baV) = Self.advanceSpringScalar(&currentBarAlpha, velocity: &barAlphaVel, target: targetBarAlpha, omega: fadeSpringOmega, dt: dt)
+        let (caD, caV) = Self.advanceSpringScalar(&currentCornerAlpha, velocity: &cornerAlphaVel, target: targetCornerAlpha, omega: fadeSpringOmega, dt: dt)
 
-        let opDiff = abs(targetTopOpacity - currentTopOpacity)
-        let seamDiff = abs(targetSeamRawOpacity - currentSeamRawOpacity)
-        let converged = (maxRGBDiff < 0.75 / 255.0) && (opDiff < 0.002) && (seamDiff < 0.002)
+        let scalarDiff = max(max(opD, srD), max(baD, caD))
+        let scalarVel = max(max(opV, srV), max(baV, caV))
+
+        let converged = (maxOKLabDiff < 0.0012)
+            && (maxOKLabVel < 0.004)
+            && (scalarDiff < 0.002)
+            && (scalarVel < 0.01)
+
         if converged {
-            currentBarRGB = targetBarRGB
-            currentCornerRGB = targetCornerRGB
-            currentTopOpacity = targetTopOpacity
-            currentSeamRawOpacity = targetSeamRawOpacity
+            if currentVisible {
+                snapAllTargetsAndZeroVelocities()
+            } else {
+                currentBarAlpha = 0.0
+                barAlphaVel = 0.0
+                currentCornerAlpha = 0.0
+                cornerAlphaVel = 0.0
+            }
         }
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        applyInterpolatedColorsToLayers()
-        CATransaction.commit()
+        render(into: update.drawable)
 
         if converged {
-            stopColorDisplayLink()
+            stopMetalDisplayLink()
         }
     }
 
-    private func applyInterpolatedColorsToLayers() {
-        let count = ColorSampler.profileStopCount
-        guard currentBarRGB.count == count, currentCornerRGB.count == count else { return }
+    private func renderImmediateFrame() {
+        _ = syncMetalLayerDrawableSize()
+        guard let drawable = metalLayer.nextDrawable() else { return }
+        render(into: drawable)
+    }
 
-        var barCG: [CGColor] = []
-        var cornerCG: [CGColor] = []
-        barCG.reserveCapacity(count)
-        cornerCG.reserveCapacity(count)
-        let cs = activeColorSpace
-        let fallback = CGColor(gray: 0, alpha: 1)
-
-        for i in 0..<count {
-            let b = currentBarRGB[i]
-            barCG.append(
-                CGColor(
-                    colorSpace: cs,
-                    components: [CGFloat(max(0, min(1, b.x))), CGFloat(max(0, min(1, b.y))), CGFloat(max(0, min(1, b.z))), 1.0]
-                ) ?? fallback
-            )
-            let c = currentCornerRGB[i]
-            cornerCG.append(
-                CGColor(
-                    colorSpace: cs,
-                    components: [CGFloat(max(0, min(1, c.x))), CGFloat(max(0, min(1, c.y))), CGFloat(max(0, min(1, c.z))), 1.0]
-                ) ?? fallback
-            )
+    private func render(into drawable: CAMetalDrawable) {
+        guard let ctx = MetalOverlayContext.shared,
+              let commandBuffer = ctx.commandQueue.makeCommandBuffer()
+        else {
+            return
         }
 
-        rawMenuBarLayer.removeAnimation(forKey: "colors")
-        cornerLayer.removeAnimation(forKey: "colors")
-        scrimMenuBarLayer.removeAnimation(forKey: "colors")
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = drawable.texture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
 
-        cornerLayer.colors = cornerCG
-        rawMenuBarLayer.colors = cornerCG
-        scrimMenuBarLayer.colors = barCG
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else {
+            return
+        }
 
-        let scrimOp = max(0.0, min(1.0, currentSeamRawOpacity))
-        scrimMenuBarLayer.opacity = Float(scrimOp)
-        scrimMenuBarLayer.isHidden = (scrimOp <= 0.003)
+        let barA = max(0, min(1, currentBarAlpha))
+        let cornerA = max(0, min(1, currentCornerAlpha))
+        if barA > 0.0005 || cornerA > 0.0005 {
+            let width = Float(max(1.0, bounds.width))
+            let height = Float(max(1.0, bounds.height))
+            let barH = Float(max(1.0, activeMenuBarHeight))
+            let barY = max(0.0, height - barH)
+            let seamH = min(Float(activeCornerOverlap), barY)
+            let scale = Float(max(1.0, metalLayer.contentsScale))
 
-        let topOp = max(0.0, min(1.0, currentTopOpacity))
-        if topOp >= 0.998 && targetTopOpacity >= 0.995 {
-            if menuBarGroupLayer.mask != nil {
-                menuBarGroupLayer.mask = nil
+            var uniforms = TopUniforms(
+                viewSize: SIMD2<Float>(width, height),
+                menuBarHeight: barH,
+                barY: barY,
+                seamHeight: seamH,
+                backingScale: scale,
+                topOpacity: max(0, min(1, currentTopOpacity)),
+                seamRawOpacity: max(0, min(1, currentSeamRawOpacity)),
+                barAlpha: barA,
+                cornerAlpha: cornerA,
+                rawSpanCount: rawSpanCount,
+                mergedSpanCount: mergedSpanCount
+            )
+
+            encoder.setRenderPipelineState(ctx.pipelineState)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<TopUniforms>.stride, index: 0)
+            currentBarOKLab.withUnsafeBytes { ptr in
+                if let base = ptr.baseAddress {
+                    encoder.setFragmentBytes(base, length: ptr.count, index: 1)
+                }
+            }
+            currentCornerOKLab.withUnsafeBytes { ptr in
+                if let base = ptr.baseAddress {
+                    encoder.setFragmentBytes(base, length: ptr.count, index: 2)
+                }
+            }
+            rawSpansBuffer.withUnsafeBytes { ptr in
+                if let base = ptr.baseAddress {
+                    encoder.setFragmentBytes(base, length: ptr.count, index: 3)
+                }
+            }
+            mergedSpansBuffer.withUnsafeBytes { ptr in
+                if let base = ptr.baseAddress {
+                    encoder.setFragmentBytes(base, length: ptr.count, index: 4)
+                }
+            }
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
+
+        encoder.endEncoding()
+        commandBuffer.present(drawable)
+        commandBuffer.commit()
+    }
+
+    @inline(__always)
+    private static func p3ToLinearComponent(_ c: Float) -> Float {
+        let x = max(0.0, min(1.0, c))
+        return (x <= 0.04045) ? (x / 12.92) : powf((x + 0.055) / 1.055, 2.4)
+    }
+
+    /// Exact Display P3 (gamma-encoded) -> OKLab conversion (no sRGB gamut clipping; < 3e-7 float32 round-trip error).
+    @inline(__always)
+    private static func displayP3ToOKLab(_ rgb: SIMD3<Float>) -> SIMD4<Float> {
+        let r = p3ToLinearComponent(rgb.x)
+        let g = p3ToLinearComponent(rgb.y)
+        let b = p3ToLinearComponent(rgb.z)
+
+        let l = 0.4813798544 * r + 0.4621183697 * g + 0.0565017758 * b
+        let m = 0.2288319449 * r + 0.6532168128 * g + 0.1179512422 * b
+        let s = 0.0839457557 * r + 0.2241652689 * g + 0.6918889754 * b
+
+        let l_ = cbrtf(max(0.0, l))
+        let m_ = cbrtf(max(0.0, m))
+        let s_ = cbrtf(max(0.0, s))
+
+        let L =  0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
+        let A =  1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
+        let B =  0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+        return SIMD4<Float>(L, A, B, 0)
+    }
+
+    private static func displayP3StopsToOKLab(_ stops: [SIMD3<Float>], into out: inout [SIMD4<Float>]) {
+        let count = ColorSampler.profileStopCount
+        if out.count != count {
+            out = Array(repeating: .zero, count: count)
+        }
+        guard !stops.isEmpty else {
+            for i in 0..<count { out[i] = .zero }
+            return
+        }
+        if stops.count == count {
+            for i in 0..<count {
+                out[i] = displayP3ToOKLab(stops[i])
             }
         } else {
-            let midAlpha = 1.0 - (1.0 - topOp) * 0.25
-            menuBarAlphaMask.colors = [
-                CGColor(gray: 1, alpha: 1.00),
-                CGColor(gray: 1, alpha: CGFloat(midAlpha)),
-                CGColor(gray: 1, alpha: CGFloat(topOp)),
-            ]
-            menuBarAlphaMask.locations = [0.0, 0.36, 1.0]
-            if menuBarGroupLayer.mask !== menuBarAlphaMask {
-                menuBarGroupLayer.mask = menuBarAlphaMask
+            let lastIdx = stops.count - 1
+            for i in 0..<count {
+                let srcIdx = min(lastIdx, (i * lastIdx) / max(1, count - 1))
+                out[i] = displayP3ToOKLab(stops[srcIdx])
             }
         }
-    }
-
-    private static func normalizeRGB(_ rgb: [SIMD3<Double>], fallbackColors: [CGColor]) -> [SIMD3<Double>] {
-        let target = ColorSampler.profileStopCount
-        if rgb.count == target { return rgb }
-        if fallbackColors.count == target {
-            return fallbackColors.map { cg in
-                if let comps = cg.components, !comps.isEmpty {
-                    if comps.count >= 3 {
-                        return SIMD3<Double>(Double(comps[0]), Double(comps[1]), Double(comps[2]))
-                    }
-                    let g = Double(comps[0])
-                    return SIMD3<Double>(g, g, g)
-                }
-                return .zero
-            }
-        }
-        return Array(repeating: .zero, count: target)
     }
 
     func updateBottom(
@@ -657,24 +1087,6 @@ final class MelismaBackingView: NSView {
             alphas.append(alpha)
         }
         return (clampedLocs, alphas)
-    }
-
-    private func animateOpacity(of layer: CALayer, to target: Float, duration: CFTimeInterval) {
-        if duration > 0 {
-            let anim = CABasicAnimation(keyPath: "opacity")
-            anim.fromValue = layer.presentation()?.opacity ?? layer.opacity
-            anim.toValue = target
-            anim.duration = duration
-            anim.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            layer.add(anim, forKey: "opacity")
-        } else {
-            layer.removeAnimation(forKey: "opacity")
-        }
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layer.opacity = target
-        CATransaction.commit()
     }
 
     private static func lockStandardDynamicRange(_ layer: CALayer) {

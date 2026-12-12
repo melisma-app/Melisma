@@ -21,9 +21,9 @@
 /* Sync engines */
 "syncEngine.label" = "同步引擎";
 "syncEngine.scrollBurst.short" = "智能突发";
-"syncEngine.scrollBurst.help" = "滚动或点击时以 30fps 响应，不会触发 macOS 录屏指示器。";
-"syncEngine.realtimeStream.short" = "60fps 串流";
-"syncEngine.realtimeStream.notice" = "开启 60fps 串流时，macOS 会显示系统录屏指示器。";
+"syncEngine.scrollBurst.help" = "空闲零截图、仅在画面变化时响应，不会触发 macOS 录屏指示器。";
+"syncEngine.realtimeStream.short" = "实时串流";
+"syncEngine.realtimeStream.notice" = "24fps 连续串流（超低延迟）。开启时 macOS 菜单栏会显示紫色录屏指示器。";
 
 /* Contrast policies */
 "contrastPolicy.adaptiveContrast" = "保留色彩";

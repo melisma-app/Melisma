@@ -21,9 +21,9 @@
 /* Sync engines */
 "syncEngine.label" = "同期エンジン";
 "syncEngine.scrollBurst.short" = "スマートバースト";
-"syncEngine.scrollBurst.help" = "スクロールやクリック時に30fpsで応答し、画面収録インジケータは表示されません。";
-"syncEngine.realtimeStream.short" = "60fpsストリーム";
-"syncEngine.realtimeStream.notice" = "60fpsストリーム使用中はmacOSの画面収録インジケータが表示されます。";
+"syncEngine.scrollBurst.help" = "待機時キャプチャ0回で動きに反応し、画面収録インジケータは表示されません。";
+"syncEngine.realtimeStream.short" = "ライブストリーム";
+"syncEngine.realtimeStream.notice" = "24fps連続ストリーム（超低遅延）です。使用中はmacOSの紫色の画面収録インジケータが表示されます。";
 
 /* Contrast policies */
 "contrastPolicy.adaptiveContrast" = "色を維持";

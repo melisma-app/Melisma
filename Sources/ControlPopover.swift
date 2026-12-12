@@ -37,20 +37,44 @@ enum SyncEngine: String, CaseIterable, Sendable {
 }
 
 enum BurstBackoff {
-    static let activeIntervalNormal: TimeInterval = 0.033
-    static let activeIntervalLowPower: TimeInterval = 0.100
-    static let backoffInterval: TimeInterval = 0.250
-    static let backoffThreshold: Int = 12
-    static let maxUnchangedCount: Int = 16
+    /// Fluid motion-only scroll tracking: ~15Hz ONLY while top-edge colors are actively shifting
+    /// (overlapping smoothly with the 0.26s OKLab spring glide), rapidly backing off when static
+    /// and dropping to 0/s the moment motion ends.
+    static let scrollReactiveIntervalNormal: TimeInterval = 0.065
+    static let scrollReactiveIntervalLowPower: TimeInterval = 0.14
+    static let scrollSecondProbeInterval: TimeInterval = 0.18
+    static let scrollMidBackoffInterval: TimeInterval = 0.55
+    static let scrollSlowBackoffInterval: TimeInterval = 1.40
+    /// Minimum spacing between safety scroll probes on windows proven to have static solid titlebars.
+    static let staticScrollCooldown: TimeInterval = 2.50
+    /// Brief delay after scroll begins so the first probe reads actual scrolled pixels (not delta=0 touch).
+    static let scrollInitialProbeDelay: TimeInterval = 0.030
+    /// Clean settle debounce delays after scroll or click input.
+    static let scrollSettleDelay: TimeInterval = 0.14
+    static let clickProbeDelay: TimeInterval = 0.030
+    static let clickSettleDelay: TimeInterval = 0.18
+    /// Minimum spacing between consecutive unchanged click probes on static solid titlebars.
+    static let staticClickCooldown: TimeInterval = 0.65
+    /// Minimum per-channel RGB delta (0..1) across the 64-stop contour to count as a visual change.
+    static let perceptualDeltaThreshold: Double = 3.5 / 255.0
+    /// Minimum interval between bounds-triggered captures while continuously dragging/resizing.
+    static let dragCaptureMinInterval: TimeInterval = 0.25
 
-    static func requiredInterval(unchangedCount: Int, lowPowerMode: Bool) -> TimeInterval {
-        let activeBurstInterval = lowPowerMode ? activeIntervalLowPower : activeIntervalNormal
-        return unchangedCount >= backoffThreshold ? backoffInterval : activeBurstInterval
-    }
-
-    static func nextUnchangedCount(current: Int, isWindowSwitch: Bool, sameSignature: Bool) -> Int {
-        guard !isWindowSwitch, sameSignature else { return 0 }
-        return min(maxUnchangedCount, current + 1)
+    static func scrollInterval(unchangedInGesture: Int, staticStreak: Int, lowPowerMode: Bool) -> TimeInterval {
+        if staticStreak >= 2 {
+            return lowPowerMode ? 3.50 : staticScrollCooldown
+        }
+        let base = lowPowerMode ? scrollReactiveIntervalLowPower : scrollReactiveIntervalNormal
+        switch unchangedInGesture {
+        case 0:
+            return base
+        case 1:
+            return lowPowerMode ? 0.32 : scrollSecondProbeInterval
+        case 2:
+            return lowPowerMode ? 0.85 : scrollMidBackoffInterval
+        default:
+            return lowPowerMode ? 2.00 : scrollSlowBackoffInterval
+        }
     }
 }
 
@@ -587,7 +611,7 @@ struct ControlPopoverView: View {
     }
 
     private var appVersionLabel: String {
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0"
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.0"
         return "v\(ver)"
     }
 

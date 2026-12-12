@@ -44,6 +44,7 @@ swiftc \
   -framework CoreMedia \
   -framework CoreVideo \
   -framework CryptoKit \
+  -framework Metal \
   -framework QuartzCore \
   -framework ScreenCaptureKit \
   -framework ServiceManagement \

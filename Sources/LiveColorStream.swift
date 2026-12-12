@@ -5,13 +5,14 @@ import CoreVideo
 import ScreenCaptureKit
 import os
 
-/// Lean 60fps pure-color SCStream capturing only the clean 6pt top-edge anticipation strip
-/// (`y = menuBarHeight + 2.0`, `384x8` 32BGRA) with zero Metal/CoreImage/blur.
+/// Lean 24fps (15fps LPM) pure-color SCStream capturing only the clean 6pt top-edge anticipation strip
+/// (`y = menuBarHeight + 2.0`, `384x8` 32BGRA) with zero Metal/CoreImage/blur and zero per-frame allocations.
 final class LiveColorStream: NSObject, SCStreamOutput, @unchecked Sendable {
     private struct ControlState {
         var frozen: Bool = false
         var mainBusy: Bool = false
         var running: Bool = false
+        var activeFPS: Int = 24
         var winStartFrac: CGFloat = 0.0
         var winEndFrac: CGFloat = 1.0
         var windowFracs: [ClosedRange<CGFloat>] = []
@@ -21,6 +22,10 @@ final class LiveColorStream: NSObject, SCStreamOutput, @unchecked Sendable {
         var brightnessCap: Double = TuningParameters.defaults.brightnessCap
         var canvasAnchor: CanvasColorAnchor? = nil
         var canvasAnchorStrength: Double = TuningParameters.defaults.canvasAnchor
+        var lastRawStripHash: UInt64 = 0
+        var hasLastRawStripHash: Bool = false
+        var lastEmittedBarSig: [UInt32] = []
+        var lastEmittedCornerSig: [UInt32] = []
         var stream: SCStream? = nil
     }
 
@@ -29,6 +34,8 @@ final class LiveColorStream: NSObject, SCStreamOutput, @unchecked Sendable {
     private let onSample: @MainActor @Sendable (SampledAppearance) -> Void
     private let streamQueue = DispatchQueue(label: "app.melisma.Melisma.livecolorstream", qos: .userInteractive)
     private let stateLock = OSAllocatedUnfairLock(initialState: ControlState())
+    /// Accessed strictly on `streamQueue` inside `stream(_:didOutputSampleBuffer:of:)` — zero locks, zero per-frame allocations.
+    private var analysisScratch = ColorSampler.AnalysisScratch()
 
     init(
         geom: ScreenGeometry,
@@ -80,6 +87,15 @@ final class LiveColorStream: NSObject, SCStreamOutput, @unchecked Sendable {
             fallback: TuningParameters.defaults.canvasAnchor
         )
         stateLock.withLock {
+            let paramsChanged = $0.winStartFrac != clampedStart
+                || $0.winEndFrac != clampedEnd
+                || $0.windowFracs != clampedFracs
+                || $0.glyphPolarity != glyphPolarity
+                || $0.applyContrastGuard != applyContrastGuard
+                || $0.horizontalSpread != clampedSpread
+                || $0.brightnessCap != clampedCap
+                || $0.canvasAnchor != canvasAnchor
+                || $0.canvasAnchorStrength != clampedAnchorStrength
             $0.frozen = frozen
             $0.winStartFrac = clampedStart
             $0.winEndFrac = clampedEnd
@@ -90,6 +106,11 @@ final class LiveColorStream: NSObject, SCStreamOutput, @unchecked Sendable {
             $0.brightnessCap = clampedCap
             $0.canvasAnchor = canvasAnchor
             $0.canvasAnchorStrength = clampedAnchorStrength
+            if paramsChanged {
+                $0.hasLastRawStripHash = false
+                $0.lastEmittedBarSig.removeAll(keepingCapacity: true)
+                $0.lastEmittedCornerSig.removeAll(keepingCapacity: true)
+            }
         }
     }
 
@@ -100,8 +121,13 @@ final class LiveColorStream: NSObject, SCStreamOutput, @unchecked Sendable {
             fallback: TuningParameters.defaults.canvasAnchor
         )
         stateLock.withLock {
-            $0.canvasAnchor = anchor
-            $0.canvasAnchorStrength = clampedStrength
+            if $0.canvasAnchor != anchor || $0.canvasAnchorStrength != clampedStrength {
+                $0.canvasAnchor = anchor
+                $0.canvasAnchorStrength = clampedStrength
+                $0.hasLastRawStripHash = false
+                $0.lastEmittedBarSig.removeAll(keepingCapacity: true)
+                $0.lastEmittedCornerSig.removeAll(keepingCapacity: true)
+            }
         }
     }
 
@@ -111,6 +137,9 @@ final class LiveColorStream: NSObject, SCStreamOutput, @unchecked Sendable {
             if state.running { return true }
             state.running = true
             state.mainBusy = false
+            state.hasLastRawStripHash = false
+            state.lastEmittedBarSig.removeAll(keepingCapacity: true)
+            state.lastEmittedCornerSig.removeAll(keepingCapacity: true)
             return false
         }
         guard !alreadyRunning else { return }
@@ -145,8 +174,11 @@ final class LiveColorStream: NSObject, SCStreamOutput, @unchecked Sendable {
                 config.sourceRect = CGRect(x: 0, y: stripY, width: self.geom.cgFrame.width, height: 6.0)
                 config.width = 384
                 config.height = 8
+                config.scalesToFit = true
+                config.preservesAspectRatio = false
+                let targetFPS: CMTimeScale = ProcessInfo.processInfo.isLowPowerModeEnabled ? 15 : 24
                 config.pixelFormat = kCVPixelFormatType_32BGRA
-                config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+                config.minimumFrameInterval = CMTime(value: 1, timescale: targetFPS)
                 config.queueDepth = 2
                 config.showsCursor = false
                 config.capturesAudio = false
@@ -157,6 +189,7 @@ final class LiveColorStream: NSObject, SCStreamOutput, @unchecked Sendable {
 
                 let shouldStart = self.stateLock.withLock { state -> Bool in
                     guard state.running else { return false }
+                    state.activeFPS = Int(targetFPS)
                     state.stream = newStream
                     return true
                 }
@@ -194,6 +227,9 @@ final class LiveColorStream: NSObject, SCStreamOutput, @unchecked Sendable {
         let activeStream = stateLock.withLock { state -> SCStream? in
             state.running = false
             state.mainBusy = false
+            state.hasLastRawStripHash = false
+            state.lastEmittedBarSig.removeAll(keepingCapacity: true)
+            state.lastEmittedCornerSig.removeAll(keepingCapacity: true)
             let existing = state.stream
             state.stream = nil
             return existing
@@ -212,10 +248,20 @@ final class LiveColorStream: NSObject, SCStreamOutput, @unchecked Sendable {
     ) {
         guard type == .screen, CMSampleBufferIsValid(sampleBuffer) else { return }
 
-        let (shouldProcess, winStartFrac, winEndFrac, windowFracs, glyphPolarity, applyContrastGuard, horizontalSpread, brightnessCap, canvasAnchor, canvasAnchorStrength) = stateLock.withLock { state -> (Bool, CGFloat, CGFloat, [ClosedRange<CGFloat>], MenuBarGlyphPolarity, Bool, Double, Double, CanvasColorAnchor?, Double) in
+        // Skip idle/blank/suspended frames emitted by ScreenCaptureKit when display content didn't change.
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+           let statusRaw = attachments.first?[.status] as? Int,
+           let status = SCFrameStatus(rawValue: statusRaw),
+           status != .complete
+        {
+            return
+        }
+
+        let (shouldProcess, activeFPS, winStartFrac, winEndFrac, windowFracs, glyphPolarity, applyContrastGuard, horizontalSpread, brightnessCap, canvasAnchor, canvasAnchorStrength) = stateLock.withLock { state -> (Bool, Int, CGFloat, CGFloat, [ClosedRange<CGFloat>], MenuBarGlyphPolarity, Bool, Double, Double, CanvasColorAnchor?, Double) in
             guard state.running, !state.frozen, !state.mainBusy else {
                 return (
                     false,
+                    state.activeFPS,
                     state.winStartFrac,
                     state.winEndFrac,
                     state.windowFracs,
@@ -229,6 +275,7 @@ final class LiveColorStream: NSObject, SCStreamOutput, @unchecked Sendable {
             }
             return (
                 true,
+                state.activeFPS,
                 state.winStartFrac,
                 state.winEndFrac,
                 state.windowFracs,
@@ -259,9 +306,39 @@ final class LiveColorStream: NSObject, SCStreamOutput, @unchecked Sendable {
         let sliceWidth = col1 - col0
         guard sliceWidth >= 16 else { return }
 
+        // Fast FNV-1a hash of quantized (>>1) strip pixels before full Gaussian analysis.
+        let sliceBase = baseAddress.advanced(by: col0 * 4)
+        var rawHash: UInt64 = 14695981039346656037
+        let rowStep = max(1, height / 4)
+        let colStep = max(1, sliceWidth / 96)
+        var ry = 0
+        while ry < height {
+            let rowPtr = sliceBase.advanced(by: ry * bytesPerRow)
+            var rx = 0
+            while rx < sliceWidth {
+                let px = rx * 4
+                let packed = (UInt64(rowPtr[px] >> 1) << 16)
+                    | (UInt64(rowPtr[px + 1] >> 1) << 8)
+                    | UInt64(rowPtr[px + 2] >> 1)
+                rawHash = (rawHash ^ packed) &* 1099511628211
+                rx += colStep
+            }
+            ry += rowStep
+        }
+        let stripHash = rawHash
+        let rawUnchanged = stateLock.withLock { state -> Bool in
+            if state.hasLastRawStripHash && state.lastRawStripHash == stripHash {
+                return true
+            }
+            state.lastRawStripHash = stripHash
+            state.hasLastRawStripHash = true
+            return false
+        }
+        guard !rawUnchanged else { return }
+
         let sliceWidthPt = geom.cgFrame.width * max(0.01, winEndFrac - winStartFrac)
         guard let appearance = ColorSampler.analyzePixelBuffer(
-            baseAddress: baseAddress.advanced(by: col0 * 4),
+            baseAddress: sliceBase,
             bytesPerRow: bytesPerRow,
             width: sliceWidth,
             height: height,
@@ -271,19 +348,27 @@ final class LiveColorStream: NSObject, SCStreamOutput, @unchecked Sendable {
             xEndFrac: winEndFrac,
             windowFracs: windowFracs,
             colorSpace: targetColorSpace,
-            colorSpaceTag: "stream=60fps",
+            colorSpaceTag: "stream=\(activeFPS)fps",
             glyphPolarity: glyphPolarity,
             applyContrastGuard: applyContrastGuard,
             horizontalSpread: horizontalSpread,
             brightnessCap: brightnessCap,
             canvasAnchor: canvasAnchor,
-            canvasAnchorStrength: canvasAnchorStrength
+            canvasAnchorStrength: canvasAnchorStrength,
+            scratch: &analysisScratch
         ) else {
             return
         }
 
         let acquired = stateLock.withLock { state -> Bool in
             guard state.running, !state.mainBusy else { return false }
+            if state.lastEmittedBarSig == appearance.barSignature &&
+               state.lastEmittedCornerSig == appearance.cornerSignature
+            {
+                return false
+            }
+            state.lastEmittedBarSig = appearance.barSignature
+            state.lastEmittedCornerSig = appearance.cornerSignature
             state.mainBusy = true
             return true
         }

@@ -21,9 +21,9 @@
 /* Sync engines */
 "syncEngine.label" = "Sync Engine";
 "syncEngine.scrollBurst.short" = "Smart Burst";
-"syncEngine.scrollBurst.help" = "30fps adaptive burst on scroll or click with zero recording indicator.";
-"syncEngine.realtimeStream.short" = "60fps Stream";
-"syncEngine.realtimeStream.notice" = "macOS displays its screen-recording indicator while 60fps Stream is active.";
+"syncEngine.scrollBurst.help" = "Event-driven capture (0/s at idle) with smooth Metal glow and no recording indicator.";
+"syncEngine.realtimeStream.short" = "Live Stream";
+"syncEngine.realtimeStream.notice" = "Continuous 24fps stream (ultra-low latency). macOS shows the purple screen-recording indicator while active.";
 
 /* Contrast policies */
 "contrastPolicy.adaptiveContrast" = "Preserve Color";
