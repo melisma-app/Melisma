@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://melisma-app.github.io/Melisma/">Webサイト &amp; インタラクティブプレビュー</a> ·
-  <a href="https://github.com/melisma-app/Melisma/releases/latest">v1.1.0 をダウンロード</a> ·
+  <a href="https://github.com/melisma-app/Melisma/releases/latest">v1.2.0 をダウンロード</a> ·
   <a href="#インストール">Homebrew</a> ·
   <a href="#プライバシー">プライバシー</a>
 </p>
@@ -49,12 +49,13 @@ Melisma は、アクティブウィンドウ上端の色をディスプレイ本
 - **彩度を保つコントラスト保護**: メニューバーの文字色（白文字 / 黒文字）に自動追従し、明るすぎるタイトルバーを抑えながらも濁ったグレーにならず鮮やかな色味を残します。
 - **壁紙の透け防止**: メニューバー背面の壁紙輝度（列ごとの p85）を測り、暗いアプリの上に明るい壁紙が透けないよう上部不透明度を自動調整します。
 - **コーナー継ぎ目補完（上部 28pt / 下部 32pt）**: SIP を無効化したりアプリウィンドウ自体を変更したりせず、ノッチや OLED ディスプレイの角丸外側に生じる壁紙の隙間を自然に埋めます。
-- **スマートバースト（標準）&amp; 60fps ストリーム**:
-  - **スマートバースト（標準）**: スクロール・クリック・アプリ切替・テーマ変更時にワンショットの `SCScreenshotManager` で素早く追従し、**macOS の画面収録インジケータが表示されません**。
-  - **60fps ストリーム**: 連続スクロール向けの `SCStream` オプションエンジンです（有効時は macOS 標準の画面収録インジケータが表示されます）。
-- **120Hz テーマクロスフェード**: ライト / ダークモード切替時もメニューバーの色が滑らかに移行します。
+- **単一 Metal OKLab スプリンググロウ &amp; 単色バー固定**: Display P3 SDR の単一 `CAMetalLayer` 上で OKLab 臨界減衰スプリングと 1-LSB ディザリングを描画し、静止時は GPU/CPU を 0% に停止。単色タイトルバーでは壁紙の透けを完全に抑えます。
+- **スマートバースト（標準・待機0回）&amp; ライブストリーム**:
+  - **スマートバースト（標準）**: 待機時キャプチャ 0 回・操作時のみ応答する統合 `SCScreenshotManager` エンジンで、システムデーモン負荷を抑えつつ **macOS の画面収録インジケータが表示されません**。
+  - **ライブストリーム**: 超低遅延の連続スクロール向け 24fps `SCStream` オプションエンジンです（使用中は macOS の紫色の画面収録インジケータが表示されます）。
+- **滑らかなテーマクロスフェード**: ライト / ダークモード切替時もメニューバーの色が滑らかに移行します。
 - **マルチディスプレイ対応**: 「ディスプレイごとに個別の操作スペース」を尊重し、メニューバーのないサブディスプレイには描画しません。
-- **純粋ネイティブ &amp; 監査可能**: 外部ライブラリなしの Swift ファイル7本（AppKit / CoreGraphics / ScreenCaptureKit / CryptoKit）のみで構成。バックグラウンド通信ゼロ（手動で「アップデートを確認」をクリックした時のみ GitHub に接続）、計測 SDK ゼロ、リリースビルドでの `/tmp` 書き込みゼロです。
+- **純粋ネイティブ &amp; 監査可能**: 外部ライブラリなしの Swift ファイル7本（AppKit / CoreGraphics / Metal / ScreenCaptureKit / CryptoKit）のみで構成。バックグラウンド通信ゼロ（手動で「アップデートを確認」をクリックした時のみ GitHub に接続）、計測 SDK ゼロ、リリースビルドでの `/tmp` 書き込みゼロです。
 - **5言語ローカライズ**: 英語（既定）、日本語、韓国語、簡体字中国語、繁体字中国語（`en` / `ja` / `ko` / `zh-Hans` / `zh-Hant`）。
 
 ---
@@ -82,7 +83,7 @@ brew install --cask --no-quarantine melisma-app/tap/melisma
 > [!IMPORTANT]
 > **無料 DMG で Gatekeeper 警告が出る理由**: Apple の公証（Notarization）には年額 $99 の有料 Developer アカウントが必要なため、無料の GPL-3.0 ビルドはアドホック署名で配布しています。バックグラウンド通信なし・外部依存なしの Swift ソース7ファイルをそのまま確認でき、`./build.sh` でローカルビルドも可能です。
 
-1. [Releases](https://github.com/melisma-app/Melisma/releases) から `Melisma-1.1.0-arm64.dmg` をダウンロードします。
+1. [Releases](https://github.com/melisma-app/Melisma/releases) から `Melisma-1.2.0-arm64.dmg` をダウンロードします。
 2. **Melisma.app** を `/Applications` にドラッグします。
 3. 初回起動前に検疫属性を一度だけ解除します（Apple Silicon ではアドホック署名アプリに「このまま開く」ボタンが出ず、*"壊れています"* と表示される場合があります）。
    ```bash

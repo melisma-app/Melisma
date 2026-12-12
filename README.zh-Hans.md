@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://melisma-app.github.io/Melisma/">官网与交互预览</a> ·
-  <a href="https://github.com/melisma-app/Melisma/releases/latest">下载 v1.1.0</a> ·
+  <a href="https://github.com/melisma-app/Melisma/releases/latest">下载 v1.2.0</a> ·
   <a href="#安装方式">Homebrew</a> ·
   <a href="#隐私说明">隐私说明</a>
 </p>
@@ -49,12 +49,13 @@ Melisma 会在显示器原生色域下采样当前活动窗口的顶部边缘，
 - **保彩对比度保护**：自动识别菜单栏文字极性（白色文字 / 黑色文字），压暗过亮的标题栏时不把彩色压成发灰的脏色。
 - **壁纸漏光抑制**：实时检测菜单栏后方壁纸亮度（按列 p85），动态提升顶部不透明度，防止亮色壁纸从深色应用上方透出。
 - **圆角缝隙补全（顶部 28pt / 底部 32pt）**：无需关闭 SIP，也不修改前台窗口本身，即可消除刘海屏与 OLED 屏幕上圆角外侧露出的壁纸小三角。
-- **智能突发（默认）与 60fps 串流**：
-  - **智能突发（默认）**：滚动、点击、切换应用或明暗主题时通过单次 `SCScreenshotManager` 突发响应，**不会触发 macOS 录屏指示器**。
-  - **60fps 串流**：可选的连续 `SCStream` 引擎，适合高频滚动场景（开启期间会显示系统标准录屏指示器）。
-- **120Hz 主题淡入淡出**：切换浅色 / 深色外观时，菜单栏色彩平滑过渡无闪烁。
+- **单层 Metal OKLab 弹簧辉光与纯色锁定**：在单个 Display P3 SDR `CAMetalLayer` 上通过 OKLab 临界阻尼弹簧与 1-LSB 抖动平滑过渡，收敛后 GPU/CPU 降至 0%；纯色标题栏零壁纸漏光。
+- **智能突发（默认·空闲零截图）与实时串流**：
+  - **智能突发（默认）**：事件驱动的单次整合 `SCScreenshotManager` 引擎，空闲时每秒 0 次截图、几乎不唤醒系统守护进程，且**不会触发 macOS 录屏指示器**。
+  - **实时串流**：可选的 24fps 连续 `SCStream` 超低延迟引擎（开启期间 macOS 菜单栏会显示紫色录屏指示器）。
+- **平滑主题淡入淡出**：切换浅色 / 深色外观时，菜单栏色彩平滑过渡无闪烁。
 - **多显示器适配**：遵循“显示器具有单独的空间”设置，不会误涂无菜单栏的副屏。
-- **纯原生、可审计**：零第三方依赖，仅 7 个纯 Swift 文件（AppKit / CoreGraphics / ScreenCaptureKit / CryptoKit）；零后台网络请求（仅在您手动点击“检查更新”时连接 GitHub）、零统计 SDK、Release 构建零 `/tmp` 写入。
+- **纯原生、可审计**：零第三方依赖，仅 7 个纯 Swift 文件（AppKit / CoreGraphics / Metal / ScreenCaptureKit / CryptoKit）；零后台网络请求（仅在您手动点击“检查更新”时连接 GitHub）、零统计 SDK、Release 构建零 `/tmp` 写入。
 - **多语言界面**：内置英语（默认）、简体中文、繁体中文、韩语、日语（`en` / `zh-Hans` / `zh-Hant` / `ko` / `ja`）。
 
 ---
@@ -82,7 +83,7 @@ brew install --cask --no-quarantine melisma-app/tap/melisma
 > [!IMPORTANT]
 > **为什么免费 DMG 会触发 Gatekeeper 提示**：Apple 公证（Notarization）需要每年 $99 的付费开发者账号，因此免费 GPL-3.0 版本采用 ad-hoc 签名发布。全部 7 个 Swift 源文件零依赖、零后台联网，可随时源码审计或直接 `./build.sh` 本地编译。
 
-1. 前往 [Releases](https://github.com/melisma-app/Melisma/releases) 下载 `Melisma-1.1.0-arm64.dmg`。
+1. 前往 [Releases](https://github.com/melisma-app/Melisma/releases) 下载 `Melisma-1.2.0-arm64.dmg`。
 2. 将 **Melisma.app** 拖入 `/Applications`。
 3. 首次打开前清除一次隔离属性（在 Apple Silicon 上，ad-hoc 签名的下载应用可能会误报*“已损坏”*且不显示“仍要打开”按钮）：
    ```bash

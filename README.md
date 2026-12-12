@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://melisma-app.github.io/Melisma/">Website &amp; Interactive Preview</a> ·
-  <a href="https://github.com/melisma-app/Melisma/releases/latest">Download v1.1.0</a> ·
+  <a href="https://github.com/melisma-app/Melisma/releases/latest">Download v1.2.0</a> ·
   <a href="#installation">Homebrew</a> ·
   <a href="#privacy">Privacy</a>
 </p>
@@ -49,12 +49,13 @@ Melisma samples the top edge of your active window in its native display color s
 - **Chroma-Preserving Contrast Guard**: Automatically adapts to macOS menu bar glyph polarity (Light Text / Dark Text) and dims overly bright titlebars without turning saturated colors into muddy gray.
 - **Wallpaper Bleed Limiter**: Samples menu bar wallpaper luminance (column p85) and dynamically adjusts top opacity so bright wallpapers never leak through deep-dark apps.
 - **Corner Seam Fill (Top 28pt / Bottom 32pt)**: Eliminates the tiny rounded-corner bleed gaps on notched and OLED/PROLED displays without touching foreground window corners.
-- **30fps Smart Burst & Optional 60fps Stream**:
-  - **Smart Burst (Default)**: Uses one-shot `SCScreenshotManager` bursts on scroll, click, app switch, and system theme change—responsive with **no macOS screen-recording indicator**.
-  - **60fps Stream**: Optional continuous `SCStream` engine for ultra-smooth live scrolling (displays macOS's standard screen-recording indicator while active).
-- **120Hz Theme Crossfade**: Smoothly transitions menu bar colors when switching between Light and Dark Mode.
+- **Single-Pass Metal OKLab Spring Glow**: Renders on one SDR-locked Display P3 `CAMetalLayer` with a critically-damped 2nd-order OKLab spring (`ζ = 1.0`, `C¹` velocity continuity) and 1-LSB triangular dithering—zero `CGColor` allocations, auto-pausing to 0% GPU/CPU once settled, and seamlessly locking uniform solid titlebars with zero wallpaper bleed.
+- **Event-Driven Smart Burst (0/s Idle) & Optional Live Stream**:
+  - **Smart Burst (Default)**: Strictly event-driven `SCScreenshotManager.captureSampleBuffer` sampling (0 captures/sec at idle, ~0.1% CPU, zero `tccd`/`replayd` churn) with **no macOS screen-recording indicator**.
+  - **Live Stream**: Optional continuous 24fps `SCStream` engine for ultra-low-latency live scrolling (clearly notes macOS's purple screen-recording indicator while active).
+- **Smooth Theme Crossfade**: Transitions menu bar colors seamlessly when switching between Light and Dark Mode.
 - **Multi-Display Aware**: Respects `Displays have separate Spaces` and never paints over barless secondary monitors.
-- **Native & Auditable**: Pure Swift (7 source files, AppKit/CoreGraphics/ScreenCaptureKit/CryptoKit), zero third-party dependencies, zero background network requests (connects to GitHub only when you manually click Check for Updates), zero telemetry, zero `/tmp` writes in release builds.
+- **Native & Auditable**: Pure Swift (7 source files, AppKit/CoreGraphics/Metal/ScreenCaptureKit/CryptoKit), zero third-party dependencies, zero background network requests (connects to GitHub only when you manually click Check for Updates), zero telemetry, zero `/tmp` writes in release builds.
 - **Localized**: English (default), Korean, Japanese, Simplified Chinese, and Traditional Chinese (`en` / `ko` / `ja` / `zh-Hans` / `zh-Hant`).
 
 ---
@@ -82,7 +83,7 @@ brew install --cask --no-quarantine melisma-app/tap/melisma
 > [!IMPORTANT]
 > **Why Gatekeeper warns on the free DMG**: Apple notarization requires a paid $99/yr Apple Developer Program account, so the free GPL-3.0 build is ad-hoc signed. All 7 Swift source files are auditable with zero dependencies and zero background network requests—or you can compile locally in one command (`./build.sh`).
 
-1. Download `Melisma-1.1.0-arm64.dmg` from [Releases](https://github.com/melisma-app/Melisma/releases).
+1. Download `Melisma-1.2.0-arm64.dmg` from [Releases](https://github.com/melisma-app/Melisma/releases).
 2. Drag **Melisma.app** into `/Applications`.
 3. Clear the quarantine attribute once before opening (on Apple Silicon, ad-hoc signed downloads can show a false *"damaged"* prompt without an *Open Anyway* button):
    ```bash

@@ -135,3 +135,38 @@ Built and signed cleanly via `./build.sh` (`swiftc -O`, 0 errors / 0 warnings, `
   - `Sources/ColorSampler.swift` — bounded process-wide PID-to-bundle-ID cache
   - `Sources/main.swift` — popover visibility/diff guards, adaptive poll timer, `.paused` shutdown, and progressive idle capture backoff
   - `build.sh` — `SIGN_IDENTITY` environment variable override support alongside standard codesigning lookup
+
+---
+
+## 7. v1.2.0 Follow-Up: System Daemon Cascade Elimination & Metal OKLab Engine (2026-12-12)
+
+### 7.1 Post-v1.1.0 Finding: Secondary macOS Daemon Cascade
+
+Follow-up live telemetry on macOS 27.2.1 (`26B8132`, M5 Pro) revealed that even with `Melisma` itself at ~4% CPU, single-shot `SCScreenshotManager.captureImage` was still firing at **13–18 calls/sec** during active use and spurious idle-burst feedback loops (`363,896` approvals over 39 h in `ScreenCaptureApprovals.plist`). Each `SCScreenshotManager` call incurs ~28.2 ms IPC latency plus ~32 ms of cascading CPU across six system daemons (`tccd` code-signature re-verification, `replayd` session + plist writes, `ControlCenter` activity attribution + `opendirectoryd` queries, `MenuBarAgent` update-source resets, and `systemstatusd`).
+
+### 7.2 v1.2.0 Architectural Changes
+
+1. **Event-Driven Zero-Idle Capture & Unified Single-Shot Pipeline** (`Sources/ColorSampler.swift`, `Sources/main.swift`, `Sources/ControlPopover.swift`):
+   - Eliminated periodic idle `SCScreenshotManager` polling and self-sustaining 30 fps burst loops (0 captures/sec at idle in Smart Burst, preserving zero macOS screen-recording indicator).
+   - Unified menu-bar wallpaper luminance, dominant `CanvasColorAnchor`, and the 64-stop top edge into a single aspect-matched `SCScreenshotManager.captureSampleBuffer` call locking the 32BGRA `CVPixelBuffer` directly (zero `CGImage` / `CGContext.draw` copy, automatic `captureImage` fallback).
+   - Added Z-order horizontal occlusion filtering (`VisibleWindowSegment`) so hidden stacked fullscreen windows never bleed cached colors or anchors into the frontmost app, plus `kCGWindowName` title-change triggers for instant keyboard tab switches and static-titlebar scroll cooldowns.
+   - Added continuous `solidStrength (0..1)` Uniform Solid Top-Bar Lock eliminating wallpaper light bleed (`opacity = 1.0`, `seamRaw = 0.0`) on solid dark/light chrome while seamlessly blending into the 64-stop contour on scrolling colorful content.
+   - Shared one `CGWindowListCopyWindowInfo` call per poll tick across all displays, added `attemptedPIDs` 30 s TTL on `SCContentFilter` cache, and set `MelismaWindow.sharingType = .none`.
+2. **Single-Pass Metal OKLab Critically-Damped Spring Overlay** (`Sources/BackingOverlay.swift`, `build.sh`, `scripts/release.sh`):
+   - Replaced the 7-layer CoreAnimation top-strip hierarchy (3× `CAGradientLayer`, 4× mask layers, and 128 `CGColor` allocations/tick = `7,680/s` at 60 Hz) with one SDR-locked Display P3 `CAMetalLayer` + runtime-compiled MSL fragment shader (zero `xcrun metal` / Xcode build dependency, `-framework Metal` only).
+   - Replaced 1st-order RGB EMA with an analytical critically-damped 2nd-order spring (`ζ = 1.0`, `C¹` velocity continuity, zero overshoot) in Display-P3 OKLab (`2.38e-7` round-trip accuracy) + 1-LSB triangular IGN dithering, driven by on-demand `CAMetalDisplayLink` (`60 Hz` normal / `30 Hz` LPM to protect ProMotion panel power; auto-stops to `0%` on convergence).
+3. **Zero-`CGColor` Swift Analysis & 24 fps Opt-In `SCStream`** (`Sources/ColorSampler.swift`, `Sources/LiveColorStream.swift`, `Sources/main.swift`):
+   - Converted `SampledAppearance` to pure value-type `Sendable` (`SIMD3<Float>`, 0 `CGColor` allocations during sampling; swatch `CGColor` allocated lazily only when `controlPopover?.isShown == true`) with actor/queue-isolated reusable `AnalysisScratch` buffers.
+   - Tuned opt-in `LiveColorStream` (`realtimeStream`) to `24 fps` normal / `15 fps` LPM with `SCFrameStatus != .complete` filtering and `0.29 µs` FNV-1a static-strip skip (`tccd 0.0%`, `replayd 0.2%`, clearly disclosing the macOS purple indicator).
+
+### 7.3 v1.2.0 Live Verification (M5 Pro / macOS 27.2.1)
+
+| Metric | `v1.1.0` (`scrollBurst` baseline) | **`v1.2.0` (`scrollBurst`)** | **`v1.2.0` (`realtimeStream` 24fps)** |
+| :--- | ---: | ---: | ---: |
+| Idle capture delta (`ScreenCaptureApprovals`) | `+105` / 8 s (`13.1/s`) | **`+0` / 12.9 s (`0.00/s`)** | **`+0` / 17.3 s (`0.00/s`)** |
+| `Melisma` idle CPU | `4.0%` | **`0.08–0.1%`** | `1.79%` |
+| `tccd` / `replayd` / `MenuBarAgent` / `ControlCenter` | `12.8% / 7.6% / 5.5% / 9.5%` (`35.4%`) | **`0.0% / 0.0% / 0.0% / 0.1%` (`0.1%`)** | **`0.0% / 0.2% / 0.0% / 0.1%` (`0.3%`)** |
+| `Melisma` RSS memory | `114.9 MB` | **`73.9 MB` (-35.7%)** | — |
+| Top-strip layers & glide `CGColor` allocs | `7 CALayers` · `7,680/s` | **`1 CAMetalLayer` · `0/s`** | **`1 CAMetalLayer` · `0/s`** |
+| `analyzePixelBuffer` (`512×16` 32BGRA) | `40.00 µs` | **`22.99 µs` (`1.74×` faster)** | **`22.99 µs`** |
+| Release binary / DMG (`arm64`, `-O`, 0 deps) | `1.5 MB` / `1.7 MB` | **`1.6 MB` / `1.7 MB`** | — |

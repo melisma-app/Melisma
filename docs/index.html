@@ -306,7 +306,7 @@
                   <span class="lg-label-muted">Sync Engine</span>
                   <div class="lg-engine-group" role="group" aria-label="Sync engine">
                     <button type="button" class="lg-capsule lg-engine-btn" data-pop-engine="scrollBurst" aria-pressed="true">Smart Burst</button>
-                    <button type="button" class="lg-capsule lg-engine-btn" data-pop-engine="realtimeStream" aria-pressed="false">60fps Stream</button>
+                    <button type="button" class="lg-capsule lg-engine-btn" data-pop-engine="realtimeStream" aria-pressed="false">Live Stream</button>
                   </div>
                 </div>
 
@@ -315,7 +315,7 @@
                     <circle cx="6" cy="6" r="5" stroke="#c084fc" stroke-width="1.3" />
                     <circle cx="6" cy="6" r="2.4" fill="#c084fc" />
                   </svg>
-                  <span>macOS displays its screen-recording indicator while 60fps Stream is active.</span>
+                  <span>Continuous 24fps stream (ultra-low latency). macOS shows the purple screen-recording indicator while active.</span>
                 </div>
               </div>
 
@@ -374,7 +374,7 @@
               <!-- Footer -->
               <div class="lg-footer">
                 <button type="button" class="lg-capsule lg-foot-btn" id="pop-reset">Reset</button>
-                <span class="lg-version">v1.1.0</span>
+                <span class="lg-version">v1.2.0</span>
                 <button type="button" class="lg-capsule lg-foot-btn" id="pop-quit">
                   <span>Quit</span>
                   <span class="lg-kbd">⌘Q</span>
@@ -432,10 +432,10 @@
                 <div class="engine-row">
                   <span class="engine-num" aria-hidden="true">03</span>
                   <div class="engine-copy">
-                    <h3>Smart Burst 30fps / 0% Idle CPU</h3>
-                    <p>One-shot ScreenCaptureKit bursts fire on scroll, click, and app switch with zero macOS recording indicator, settling to 0% CPU and 120Hz CADisplayLink convergence.</p>
+                    <h3>Metal OKLab Glow · 0/s Idle</h3>
+                    <p>Event-driven single-shot ScreenCaptureKit captures fire only on real motion or tab/app changes (0 captures/sec at idle, zero recording indicator), rendered on one Display P3 <code>CAMetalLayer</code> with a critically-damped OKLab spring.</p>
                   </div>
-                  <span class="engine-metric">30fps · 120Hz</span>
+                  <span class="engine-metric">Metal · 0/s idle</span>
                 </div>
 
                 <div class="engine-row">
@@ -486,7 +486,7 @@
             <div class="install-pane">
               <div class="install-pane-head">
                 <h3>Direct DMG Release</h3>
-                <span class="install-tag">v1.1.0 · 1.7 MB</span>
+                <span class="install-tag">v1.2.0 · 1.7 MB</span>
               </div>
               <p class="install-pane-desc">
                 Download the native Apple Silicon release directly from GitHub Releases. Free OSS builds are ad-hoc signed rather than Apple-notarized.
@@ -496,7 +496,7 @@
                   href="https://github.com/melisma-app/Melisma/releases/latest"
                   class="cta-primary btn-glow"
                 >
-                  <span>Download Melisma v1.1.0 DMG</span>
+                  <span>Download Melisma v1.2.0 DMG</span>
                 </a>
                 <span class="install-meta">Apple Silicon (arm64) · macOS 15.0+</span>
               </div>
@@ -545,15 +545,15 @@
             <div class="privacy-row">
               <h3 class="privacy-term">Zero Recording Dot in Smart Burst</h3>
               <p class="privacy-desc">
-                Default Smart Burst uses one-shot <code>SCScreenshotManager</code> captures so macOS keeps your menu bar free of the purple recording indicator. Optional 60fps <code>SCStream</code> clearly discloses when the indicator appears.
+                Default Smart Burst uses event-driven one-shot <code>SCScreenshotManager</code> captures (0/s at idle) so macOS keeps your menu bar free of the purple recording indicator. Optional 24fps <code>SCStream</code> clearly discloses when the indicator appears.
               </p>
               <span class="privacy-check">Quiet bar</span>
             </div>
 
             <div class="privacy-row">
-              <h3 class="privacy-term">Pure Swift &amp; AppKit, GPL-3.0</h3>
+              <h3 class="privacy-term">Pure Swift &amp; Metal, GPL-3.0</h3>
               <p class="privacy-desc">
-                Seven readable Swift source files using only native Apple frameworks (AppKit, CoreGraphics, QuartzCore, ScreenCaptureKit, CryptoKit). Zero third-party packages.
+                Seven readable Swift source files using only native Apple frameworks (AppKit, CoreGraphics, Metal, QuartzCore, ScreenCaptureKit, CryptoKit). Zero third-party packages.
               </p>
               <span class="privacy-check">GPL-3.0</span>
             </div>
@@ -565,7 +565,7 @@
     <footer class="site-footer">
       <div class="footer-left">
         <span class="footer-wordmark">Melisma</span>
-        <span class="footer-meta">v1.1.0 · macOS 15+ Apple Silicon · GNU GPL-3.0</span>
+        <span class="footer-meta">v1.2.0 · macOS 15+ Apple Silicon · GNU GPL-3.0</span>
       </div>
       <div class="footer-links">
         <a href="https://github.com/melisma-app/Melisma" target="_blank" rel="noopener noreferrer">GitHub</a>

@@ -21,7 +21,7 @@ Melisma is a free, open-source (`GPL-3.0`) macOS menu-bar utility that samples t
 
 ## Positioning
 
-Unlike static black-bar hiders or flat single-color menu-bar tinters, Melisma computes a 64-stop horizontal contour directly from the active window's live top edge with chroma-preserving contrast guarding and column-p85 wallpaper bleed limiting—and runs by default in a 30fps one-shot `SCScreenshotManager` Smart Burst mode that leaves **no persistent macOS screen-recording indicator** (with an optional 60fps `SCStream` engine), built in pure Swift/AppKit/CoreGraphics/ScreenCaptureKit/CryptoKit with zero third-party dependencies and zero background network requests (connects to GitHub only when you manually click Check for Updates).
+Unlike static black-bar hiders or flat single-color menu-bar tinters, Melisma computes a 64-stop horizontal contour directly from the active window's live top edge with chroma-preserving contrast guarding, uniform solid-bar locking, and column-p85 wallpaper bleed limiting—rendered on a single SDR-locked Display P3 `CAMetalLayer` with a critically-damped OKLab spring, and running by default in an event-driven `SCScreenshotManager` Smart Burst mode (0 captures/sec at idle) that leaves **no persistent macOS screen-recording indicator** (with an optional 24fps `SCStream` Live Stream engine), built in pure Swift/AppKit/CoreGraphics/Metal/ScreenCaptureKit/CryptoKit with zero third-party dependencies and zero background network requests (connects to GitHub only when you manually click Check for Updates).
 
 ## Operating Context
 
@@ -31,13 +31,13 @@ Unlike static black-bar hiders or flat single-color menu-bar tinters, Melisma co
 
 ## Capabilities and Constraints
 
-- Confirmed v1.1.0 capabilities:
-  - 64-stop two-stage Gaussian horizontal contour
+- Confirmed v1.2.0 capabilities:
+  - 64-stop two-stage Gaussian horizontal contour + continuous Uniform Solid Top-Bar Lock (zero wallpaper bleed on solid dark/light chrome)
+  - Single-pass Display P3 SDR `CAMetalLayer` + runtime-compiled MSL fragment shader + critically-damped 2nd-order OKLab spring + 1-LSB triangular dithering (`CAMetalDisplayLink` 60Hz / 30Hz LPM, auto-pauses to 0% when converged)
   - Chroma-preserving Contrast Guard (adapts to Light/Dark menu-bar glyph polarity)
-  - Wallpaper Bleed Limiter (column p85 sampling)
-  - Top `28pt` / Bottom `32pt` corner seam fill without touching foreground window corners
-  - 30fps Smart Burst (default, no screen-recording indicator) + optional 60fps `SCStream`
-  - 120Hz Light/Dark theme crossfade
+  - Wallpaper Bleed Limiter (column p85 sampling) + Z-order occlusion filtering (`VisibleWindowSegment`)
+  - Top `28pt` / Bottom `32pt` corner seam fill without touching foreground window corners (`sharingType = .none`)
+  - Event-driven unified `SCScreenshotManager.captureSampleBuffer` Smart Burst (default, 0 captures/sec at idle, no screen-recording indicator) + optional 24fps `SCStream` Live Stream
   - Multi-display aware (`Displays have separate Spaces`)
   - System HUD exclusion via `SCContentFilter` (Control Center, Notification Center, Spotlight, OSD)
   - Manual in-app Check for Updates & one-click Update & Relaunch (`UpdateChecker.swift`) with GitHub HTTPS allowlist and `CryptoKit` SHA-256 DMG verification
@@ -45,7 +45,7 @@ Unlike static black-bar hiders or flat single-color menu-bar tinters, Melisma co
 - Hard constraints for promotional visuals and web surfaces:
   - Strict privacy masking: personal portraits/avatars and Safari personal information (tabs, bookmarks, URLs, account icons) in screenshots and video must remain masked/redacted.
   - Do NOT push to GitHub during this task (local repo only).
-  - Do NOT invent commercial claims, testimonials, download counts, benchmarks, or Apple notarization status (free OSS v1.1.0 build is ad-hoc signed; Gatekeeper `xattr` / `--no-quarantine` note is factual).
+  - Do NOT invent commercial claims, testimonials, download counts, benchmarks, or Apple notarization status (free OSS v1.2.0 build is ad-hoc signed; Gatekeeper `xattr` / `--no-quarantine` note is factual).
 
 ## Brand Commitments
 
@@ -56,7 +56,7 @@ Unlike static black-bar hiders or flat single-color menu-bar tinters, Melisma co
 ## Evidence on Hand
 
 - Source code & documentation in repository (`Sources/`, `README.md`, `docs/sdk-and-architecture.md`, `docs/liquid-glass-internals.md`, `docs/release-pipeline.md`, `docs/performance-optimization.md`).
-- Release artifact: `dist/Melisma-1.1.0-arm64.dmg` (`1.7 MB`).
+- Release artifact: `dist/Melisma-1.2.0-arm64.dmg` (`1.7 MB`).
 - Programmatic Light/Dark v8 app icon generator: `scripts/build-icon.sh`.
 - Raw MacBook Pro 14" Retina (`3024x1986`) screenshots and screen recording on Desktop (`2026-12-04 16:18–16:42`), pending privacy masking and frame extraction.
 - Absences (must not fabricate): no third-party press quotes, user testimonials, star/download counts, or Apple notarization badge.
